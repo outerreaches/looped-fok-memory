@@ -142,25 +142,22 @@ SKILL_SLOTS: dict[str, tuple[int, float]] = {
     "z3": (3, 1.0),
 }
 
-_RE_Z3 = re.compile(r"\b(z3|z3-solver|bitvec|unsat_core|assert_and_track|smt\s+solver)\b|z3\.(optimize|solver|int|real|bool|array)", re.I)
-_RE_THREEJS = re.compile(r"(three\.?js|orbitcontrols|\bvoxel\b|webgl|meshstandardmaterial|perspectivecamera)", re.I)
-_RE_RUST = re.compile(r"\b(rust|rustc|cargo|clippy)\b|std::(thread|sync|collections)|pub\s+(fn|struct|enum)\s+\w+|&mut\s+\[", re.I)
-_RE_OTHER_LANG = re.compile(r"\b(c\+\+|cpp|golang|\bgo\b|\bzig\b|typescript|python|sqlite|postgres)\b", re.I)
+# Stage H On-GPU Pass-0 Skill Sentinel Tokens (emitted by g_fok_coda_reader when R=0, W=0, skill_probe > 0)
+SKILL_TOKENS: dict[str, tuple[str, int, float]] = {
+    "<|unused_200025|>": ("rust", 1, 1.0),
+    "<|unused_200026|>": ("threejs", 2, 0.8),
+    "<|unused_200027|>": ("z3", 3, 1.0),
+}
 
 
-def detect_skill_slot(user_text: str) -> tuple[str, int, float] | None:
-    """High-precision zero-latency skill detector for multi-slot Post-Coda routing."""
-    if not user_text:
+def inspect_skill_token(delta: dict) -> tuple[str, int, float] | None:
+    """Detect on-GPU Pass-0 skill sentinel token emitted at token 0 (Stage H)."""
+    txt = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
+    if not txt:
         return None
-    if _RE_Z3.search(user_text):
-        slot, sc = SKILL_SLOTS["z3"]
-        return ("z3", slot, sc)
-    if _RE_THREEJS.search(user_text):
-        slot, sc = SKILL_SLOTS["threejs"]
-        return ("threejs", slot, sc)
-    if _RE_RUST.search(user_text) and not (_RE_OTHER_LANG.search(user_text) and "rust" not in user_text.lower()):
-        slot, sc = SKILL_SLOTS["rust"]
-        return ("rust", slot, sc)
+    for tok_s, info in SKILL_TOKENS.items():
+        if tok_s in txt:
+            return info
     return None
 
 
@@ -263,6 +260,9 @@ class FOKProxyState:
         # scope=6 (both_passes + is_prefill_last): 1-token span_last steering -> KV prefix-cache invariant!
         self.ctrl_rw = pack_ctrl(alpha, vec_id=1, gate_mode=1, scope=6, reader_slot=0, is_lin=is_lin)
         self.ctrl_write_only = pack_ctrl(0.0, vec_id=1, gate_mode=7, scope=6, reader_slot=0, is_lin=is_lin)
+        # Stage H: gate_mode bit 3 (0x8) enables on-GPU Pass-0 Skill Gating (Rust/Three.js/Z3 -> 200025..200027)
+        self.ctrl_rw_skill = pack_ctrl(alpha, vec_id=1, gate_mode=9, scope=6, reader_slot=0, is_lin=is_lin)
+        self.ctrl_write_only_skill = pack_ctrl(0.0, vec_id=1, gate_mode=15, scope=6, reader_slot=0, is_lin=is_lin)
         self.ctrl_adapter = pack_adapter_ctrl(1.0)
         self.write_lock = threading.Lock()
         self._pending_cond = threading.Condition()
@@ -632,14 +632,20 @@ def make_handler(state: FOKProxyState):
             with state.write_lock:
                 has_mem = state.store.has_active_memories(ctx)
 
-            # Stage D.2 Single-Pass Unified On-GPU Read+Write Probe
+            # Stage D.2 / Stage H Single-Pass Unified On-GPU Read+Write+Skill Probe
+            skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
+            use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and skill_hdr not in SKILL_SLOTS)
             probe_payload = dict(base_payload)
             probe_payload["fok_prefill"] = PF_MM
-            probe_payload["fok_ctrl"] = state.ctrl_rw if has_mem else state.ctrl_write_only
+            if use_gpu_skill_gate:
+                probe_payload["fok_ctrl"] = state.ctrl_rw_skill if has_mem else state.ctrl_write_only_skill
+            else:
+                probe_payload["fok_ctrl"] = state.ctrl_rw if has_mem else state.ctrl_write_only
 
             t0 = time.perf_counter()
             prebuf: list[bytes] = []
             sig_tok, did_read, did_write, routed_cat = None, False, False, None
+            gpu_skill: tuple[str, int, float] | None = None
 
             try:
                 resp1 = state.open_upstream(probe_payload)
@@ -665,31 +671,39 @@ def make_handler(state: FOKProxyState):
                     has_tok = bool(d.get("reasoning_content") or d.get("content") or d.get("tool_calls"))
                     if has_tok:
                         sig_tok, did_read, did_write, routed_cat = inspect_delta_signal(d)
+                        if not did_read and not did_write and use_gpu_skill_gate:
+                            gpu_skill = inspect_skill_token(d)
                         break
 
                 sig_ms = (time.perf_counter() - t0) * 1000.0
                 LOG.info(
-                    "FOK signal: tok=%s R=%d W=%d cat=%s (%.1f ms, has_mem=%s, q=%r)",
-                    sig_tok, int(did_read), int(did_write), routed_cat, sig_ms, has_mem, user_text[:60],
+                    "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s (%.1f ms, has_mem=%s, q=%r)",
+                    sig_tok, int(did_read), int(did_write), routed_cat,
+                    gpu_skill[0] if gpu_skill else None, sig_ms, has_mem, user_text[:60],
                 )
 
-                # Quadrant (0, 0): check optional Multi-Slot Skill Dispatch (X-Fok-Skill or --enable-skills)
+                # Quadrant (0, 0): On-GPU Pass-0 Skill Gate (Stage H) or explicit X-Fok-Skill header override
                 if not did_read and not did_write:
-                    skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
                     chosen_skill: tuple[str, int, float] | None = None
+                    source = "pass0_gpu"
                     if skill_hdr in SKILL_SLOTS and skill_hdr != "memory":
                         s_id, s_sc = SKILL_SLOTS[skill_hdr]
                         chosen_skill = (skill_hdr, s_id, s_sc)
-                    elif skill_hdr != "off" and state.enable_skills:
-                        chosen_skill = detect_skill_slot(user_text)
+                        source = "header"
+                    elif gpu_skill is not None:
+                        chosen_skill = gpu_skill
 
                     if chosen_skill is not None:
                         s_name, s_id, s_sc = chosen_skill
                         resp1.close()
                         skill_payload = dict(base_payload)
                         skill_payload["fok_ctrl"] = pack_adapter_ctrl(s_sc, slot=s_id)
-                        LOG.info("Multi-Slot Skill Dispatch: skill=%s slot=%d scale=%.2f (q=%r)", s_name, s_id, s_sc, user_text[:60])
+                        t_rep = time.perf_counter()
                         with state.open_upstream(skill_payload) as resp_sk:
+                            LOG.info(
+                                "FOK Skill Dispatch (%s): skill=%s slot=%d scale=%.2f (probe=%.1f ms, open=%.1f ms, q=%r)",
+                                source, s_name, s_id, s_sc, sig_ms, (time.perf_counter() - t_rep) * 1000.0, user_text[:60],
+                            )
                             if want_stream:
                                 self._stream_passthrough(resp_sk)
                             else:
