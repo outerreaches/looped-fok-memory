@@ -135,10 +135,39 @@ def build_write_context(norm_msgs: list[dict], max_prev_chars: int = 2400) -> st
     return f"Latest user message:\n{user_text}"
 
 
-def pack_adapter_ctrl(scale: float = 1.0) -> int:
-    """Pack Stage E 32-bit `fok_ctrl` word (magic=0x7) enabling the FOK-Gated Post-Coda SwiGLU Adapter."""
+SKILL_SLOTS: dict[str, tuple[int, float]] = {
+    "memory": (0, 1.0),
+    "rust": (1, 1.0),
+    "threejs": (2, 0.8),
+    "z3": (3, 1.0),
+}
+
+_RE_Z3 = re.compile(r"\b(z3|z3-solver|bitvec|unsat_core|assert_and_track|smt\s+solver)\b|z3\.(optimize|solver|int|real|bool|array)", re.I)
+_RE_THREEJS = re.compile(r"(three\.?js|orbitcontrols|\bvoxel\b|webgl|meshstandardmaterial|perspectivecamera)", re.I)
+_RE_RUST = re.compile(r"\b(rust|rustc|cargo|clippy)\b|std::(thread|sync|collections)|pub\s+(fn|struct|enum)\s+\w+|&mut\s+\[", re.I)
+_RE_OTHER_LANG = re.compile(r"\b(c\+\+|cpp|golang|\bgo\b|\bzig\b|typescript|python|sqlite|postgres)\b", re.I)
+
+
+def detect_skill_slot(user_text: str) -> tuple[str, int, float] | None:
+    """High-precision zero-latency skill detector for multi-slot Post-Coda routing."""
+    if not user_text:
+        return None
+    if _RE_Z3.search(user_text):
+        slot, sc = SKILL_SLOTS["z3"]
+        return ("z3", slot, sc)
+    if _RE_THREEJS.search(user_text):
+        slot, sc = SKILL_SLOTS["threejs"]
+        return ("threejs", slot, sc)
+    if _RE_RUST.search(user_text) and not (_RE_OTHER_LANG.search(user_text) and "rust" not in user_text.lower()):
+        slot, sc = SKILL_SLOTS["rust"]
+        return ("rust", slot, sc)
+    return None
+
+
+def pack_adapter_ctrl(scale: float = 1.0, slot: int = 0) -> int:
+    """Pack Stage E / Multi-Slot 32-bit `fok_ctrl` word (magic=0x7) enabling Post-Coda SwiGLU Slot `slot` (0..3)."""
     aq = max(0, min(8191, int(round(scale * 256.0))))
-    val = (0x7 << 28) | aq
+    val = (0x7 << 28) | ((slot & 0x3) << 16) | aq
     return val - 0x100000000 if val >= 0x80000000 else val
 
 
@@ -202,6 +231,7 @@ class FOKProxyState:
         write_top_k: int = 12,
         default_temperature: float | None = None,
         default_top_p: float | None = None,
+        enable_skills: bool = False,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.upstream_model = upstream_model
@@ -211,6 +241,7 @@ class FOKProxyState:
         self.write_top_k = write_top_k
         self.default_temperature = default_temperature
         self.default_top_p = default_top_p
+        self.enable_skills = enable_skills
 
         if self.store_path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
             self.store = SQLiteMemoryStore(self.store_path, policy=ScopePolicyFilter(), default_top_k=top_k)
@@ -642,8 +673,29 @@ def make_handler(state: FOKProxyState):
                     sig_tok, int(did_read), int(did_write), routed_cat, sig_ms, has_mem, user_text[:60],
                 )
 
-                # Quadrant (0, 0): zero overhead, flush prebuffer and stream straight through!
+                # Quadrant (0, 0): check optional Multi-Slot Skill Dispatch (X-Fok-Skill or --enable-skills)
                 if not did_read and not did_write:
+                    skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
+                    chosen_skill: tuple[str, int, float] | None = None
+                    if skill_hdr in SKILL_SLOTS and skill_hdr != "memory":
+                        s_id, s_sc = SKILL_SLOTS[skill_hdr]
+                        chosen_skill = (skill_hdr, s_id, s_sc)
+                    elif skill_hdr != "off" and state.enable_skills:
+                        chosen_skill = detect_skill_slot(user_text)
+
+                    if chosen_skill is not None:
+                        s_name, s_id, s_sc = chosen_skill
+                        resp1.close()
+                        skill_payload = dict(base_payload)
+                        skill_payload["fok_ctrl"] = pack_adapter_ctrl(s_sc, slot=s_id)
+                        LOG.info("Multi-Slot Skill Dispatch: skill=%s slot=%d scale=%.2f (q=%r)", s_name, s_id, s_sc, user_text[:60])
+                        with state.open_upstream(skill_payload) as resp_sk:
+                            if want_stream:
+                                self._stream_passthrough(resp_sk)
+                            else:
+                                self._send_json(200, self._collect_non_stream(resp_sk))
+                        return
+
                     if want_stream:
                         self._stream_passthrough(resp1, prebuffered=prebuf)
                     else:
@@ -812,6 +864,7 @@ def main() -> None:
     ap.add_argument("--write-top-k", type=int, default=12, help="Max candidate memories shown to Write-FOK extractor")
     ap.add_argument("--default-temperature", type=float, default=None, help="Fallback temperature when client omits it")
     ap.add_argument("--default-top-p", type=float, default=None, help="Fallback top_p when client omits it")
+    ap.add_argument("--enable-skills", action="store_true", help="Enable Multi-Slot Skill Dispatch (Slot 1 Rust, Slot 2 Three.js, Slot 3 Z3)")
     ap.add_argument("--reader", choices=["mlp", "lin"], default="mlp")
     ap.add_argument("--log-level", default="INFO")
     args = ap.parse_args()
@@ -827,6 +880,7 @@ def main() -> None:
         write_top_k=args.write_top_k,
         default_temperature=args.default_temperature,
         default_top_p=args.default_top_p,
+        enable_skills=args.enable_skills,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
 
