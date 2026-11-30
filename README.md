@@ -3,6 +3,8 @@
 **Unified Single-Pass On-GPU Read+Write Feeling-of-Knowing (FOK) Memory for Looped Transformers**
 
 > Client, memory sidecar, pluggable policy layer, and OpenAI-compatible proxy for a Loom 0.3.0 **Inkling 2 Mini** (`inkling2_loop`) server running zero-text-token on-GPU Read+Write FOK gating and a `14.15 MB` FOK-gated Post-Coda SwiGLU adapter.
+>
+> **New here?** Start with the high-level narrative writeup: **[Teaching Small Local Models to Know What They Know (`docs/overview.md`)](docs/overview.md)**.
 
 ![Unified Single-Pass On-GPU Read+Write Looped FOK Architecture](docs/assets/architecture_overview.png)
 
