@@ -11,32 +11,60 @@ This repository ships the **Python memory store, policy filter, client, and Open
 | **Base model:** `unsloth/Inkling-2-Mini` (`loom-fun__unsloth-Inkling-2-Mini-loom-b5e33e1`, `Inkling-2-Mini-UD-Q4_K_XL.gguf`) | base | *(upstream Loom package)* | Frozen 3-pass looped MoE backbone |
 | **Runtime:** Loom `0.3.0` (`loom-serve`) | binary | *(upstream Loom 0.3.0)* | GPU inference runtime (tested on AMD Radeon 8060S `gfx1151`) |
 | **Sidecar 1:** `fok_bank_coding.gguf` | `5.84 MB` | `603a6eeccb7b504b93bcde7e8381aab3708d8e98406671524bf5ece3ca988ae6` | 9-tensor F32 GGUF: Pass-0 Read/Write/Category probes (`L0+L1+L2_DSH` 3.3K-tok trained, `scope=6` `span_last`-only steering — KV prefix-cache invariant), `v_oracle`, System-2 Coda MLP64 |
-| **Sidecar 2:** `fok_coda_adapter.gguf` | `14.16 MB` | `e7841bdb313b89ee3f8ab74ddf2ebca650f2777583644b635b068079cb96430e` | 3-tensor F32 GGUF: Stage E.2 KL-regularized Post-Coda SwiGLU Residual Adapter (`hidden=512`, `magic=0x7`) |
+| **Sidecar 2:** `fok_coda_adapter.gguf` | `14.16 MB` | `e7841bdb313b89ee3f8ab74ddf2ebca650f2777583644b635b068079cb96430e` | 3-tensor F32 GGUF: Stage E.2 KL-regularized Post-Coda SwiGLU Residual Adapter (`hidden=512`, `magic=0x7`, Slot 0) |
+| **Capability Cartridge (Optional):** `fok_skill_rust_v2_h1024.gguf` | `28.31 MB` | `8799fafdb2df982e8df23ef8d1589dee5d022e67582598b4ebf79f15d3eb1244` | 3-tensor F32 GGUF: Rust Systems v2 Post-Coda SwiGLU Cartridge (`hidden=1024`, `92%` `clippy_clean@1`, `96%` `test_pass@1`, Slot 1) |
 
-*(Total sidecar download: **`19.95 MB`**.)*
+*(Core memory sidecars: **`19.95 MB`**; optional Rust v2 capability cartridge: **`+28.31 MB`**.)*
 
 ### Download Sidecars
 
 - **Hugging Face (primary):** [`outerreaches/inkling-2-mini-looped-fok-sidecars`](https://huggingface.co/outerreaches/inkling-2-mini-looped-fok-sidecars)
   ```bash
   hf download outerreaches/inkling-2-mini-looped-fok-sidecars \
-    fok_bank_coding.gguf fok_coda_adapter.gguf SHA256SUMS.txt \
+    fok_bank_coding.gguf fok_coda_adapter.gguf fok_skill_rust_v2_h1024.gguf SHA256SUMS.txt \
     --local-dir ./fok-sidecars
   sha256sum -c ./fok-sidecars/SHA256SUMS.txt
   ```
-- **GitHub Releases (mirror):** Attached to [`v0.1.0`](https://github.com/outerreaches/looped-fok-memory/releases) (`fok_bank_coding.gguf`, `fok_coda_adapter.gguf`, `SHA256SUMS.txt`).
+- **GitHub Releases (mirror):** Core memory sidecars attached to [`v0.1.0`](https://github.com/outerreaches/looped-fok-memory/releases).
+
+---
+
+## Stage H — 4-Slot Multi-Skill Bank & On-GPU Pass-0 Skill Gating
+
+To serve **Slot 0 (Memory)** alongside up to **3 capability cartridges (Slots 1–3)** in one Loom 0.3.0 server with native on-GPU Pass-0 routing (zero regex):
+
+1. **Train joint Pass-0 skill probes** (`server/train_skill_router.py`) against a Pass-0 tap server (`inkling-fok-tap`) with hard negatives and multi-turn continuations/topic switches.
+2. **Pack the 4-slot bank & patch `llm.loom` + `tokenizer.json`** (`server/build_multislot_bank.py`):
+   ```bash
+   python3 server/build_multislot_bank.py \
+     --slot0 ./fok-sidecars/fok_coda_adapter.gguf \
+     --slot1 ./fok-sidecars/fok_skill_rust_v2_h1024.gguf \
+     --probes ./joint_skill_router.npz \
+     --out-gguf ./fok_skill_bank_4slot_h1024.gguf \
+     --src-loom /path/to/single_slot_h1024/llm.loom \
+     --dst-loom ./multislot_pkg/program/llm.loom \
+     --src-tokenizer /path/to/tokenizer.json \
+     --dst-tokenizer ./multislot_pkg/tokenizer.json
+   ```
+3. **Launch `looped_fok.proxy` with `--enable-skills`:**
+   - Pass-0 probe (`magic=0x6`): `gate_mode = 9` (`1|8`, Read+Write+Skill) or `15` (`7|8`, Write+Skill) emits reserved sentinel tokens `200025` (Slot 1 Rust), `200026` (Slot 2 Three.js), or `200027` (Slot 3 Z3) when `(R=0, W=0)`.
+   - Adapter replay (`magic=0x7`): `(0x7 << 28) | ((slot & 0x3) << 16) | round(scale * 256)`.
+   - Per-request override: `X-Fok-Skill: rust|threejs|z3|off`.
+   - Set `definition.prefill_capacity: 8192` in your Loom deploy JSON for long agent system prompts (`dsh` / Hermes).
+
+See [`../docs/capability_cartridges.md`](../docs/capability_cartridges.md) for the full cartridge distillation cookbook.
 
 ---
 
 ## Minimal End-to-End Reproduction
 
 ```bash
-# 1. Start the Loom 0.3.0 Stage E server on loopback :8189
+# 1. Start the Loom 0.3.0 server on loopback :8189
 loom-serve \
   --device=amdgpu://?completion_spin_ns=4294967295 \
   --pool_backing=fixed --parameter_mode=file \
   --listen=127.0.0.1:8189 \
-  --model=/path/to/deploy_stage_e.json
+  --model=/path/to/deploy_multislot_prod.json
 
 # 2. Start the OpenAI-compatible Looped FOK proxy on loopback :8190
 python3 -m looped_fok.proxy \
@@ -44,7 +72,10 @@ python3 -m looped_fok.proxy \
   --upstream http://127.0.0.1:8189 \
   --model inkling-stage-e \
   --public-model inkling-fok-memory \
-  --store ~/.local/share/looped-fok/memories.json
+  --store ~/.local/share/looped-fok/memories.db \
+  --top-k 8 --write-top-k 12 \
+  --default-temperature 1.0 --default-top-p 1.0 \
+  --enable-skills
 
 # 3. Verify Write -> Ephemeral -> Cross-Session Recall (e.g. via dsh headless)
 dsh --profile headless --patch examples/fok-dsh.patch.yml \
