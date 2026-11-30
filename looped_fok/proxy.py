@@ -161,6 +161,36 @@ def inspect_skill_token(delta: dict) -> tuple[str, int, float] | None:
     return None
 
 
+def strip_leading_thinking_tag(prebuf: list[bytes]) -> list[bytes]:
+    """Remove a literal leading `<|content_thinking|>` tag from Quadrant (0,0) prebuffered SSE deltas."""
+    tag = "<|content_thinking|>"
+    out: list[bytes] = []
+    stripped = False
+    for raw in prebuf:
+        if not stripped:
+            s = raw.decode("utf-8", "ignore").strip()
+            if s.startswith("data:") and s[5:].strip() != "[DONE]":
+                try:
+                    obj = json.loads(s[5:].strip())
+                    ch = (obj.get("choices") or [None])[0]
+                    d = ch.get("delta") if ch else None
+                    if isinstance(d, dict):
+                        changed = False
+                        for k in ("reasoning_content", "content"):
+                            v = d.get(k)
+                            if isinstance(v, str) and v.startswith(tag):
+                                d[k] = v[len(tag):]
+                                changed = True
+                        if changed:
+                            stripped = True
+                            out.append(("data: " + json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                            continue
+                except Exception:
+                    pass
+        out.append(raw)
+    return out
+
+
 def pack_adapter_ctrl(scale: float = 1.0, slot: int = 0) -> int:
     """Pack Stage E / Multi-Slot 32-bit `fok_ctrl` word (magic=0x7) enabling Post-Coda SwiGLU Slot `slot` (0..3)."""
     aq = max(0, min(8191, int(round(scale * 256.0))))
@@ -710,12 +740,13 @@ def make_handler(state: FOKProxyState):
                                 self._send_json(200, self._collect_non_stream(resp_sk))
                         return
 
+                    clean_prebuf = strip_leading_thinking_tag(prebuf)
                     if want_stream:
-                        self._stream_passthrough(resp1, prebuffered=prebuf)
+                        self._stream_passthrough(resp1, prebuffered=clean_prebuf)
                     else:
-                        # Reconstruct from prebuf + remaining stream
+                        # Reconstruct from clean_prebuf + remaining stream
                         def _iter_all():
-                            yield from prebuf
+                            yield from clean_prebuf
                             yield from resp1
                         self._send_json(200, self._collect_non_stream(_iter_all()))
                     return

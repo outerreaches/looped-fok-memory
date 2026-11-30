@@ -277,6 +277,79 @@ class TestProxyIntegration(unittest.TestCase):
         self.assertEqual(p_explicit["temperature"], 0.0)
         self.assertEqual(p_explicit["top_p"], 0.9)
 
+    def test_stage_h_pass0_skill_gating_and_header_overrides_and_thinking_strip(self) -> None:
+        from looped_fok.proxy import pack_adapter_ctrl
+
+        # Verify 4-slot adapter control word bit packing (magic=0x7, slot in bits 16..17, scale*256 in bits 0..12)
+        for slot, sc in ((0, 1.0), (1, 1.0), (2, 0.8), (3, 1.0)):
+            w = pack_adapter_ctrl(sc, slot=slot) & 0xFFFFFFFF
+            self.assertEqual((w >> 28) & 0xF, 0x7)
+            self.assertEqual((w >> 16) & 0x3, slot)
+            self.assertEqual(w & 0x1FFF, int(round(sc * 256.0)))
+
+        # Enable Stage H on-GPU skill gating on live proxy state
+        self.state.enable_skills = True
+
+        # 1. Pass-0 GPU emits <|unused_200025|> (Rust -> Slot 1, scale=1.0)
+        self.mock.enqueue({"deltas": [{"content": "<|unused_200025|>"}]})
+        self.mock.enqueue({"deltas": [{"content": "pub fn add(a: i32, b: i32) -> i32 { a + b }"}]})
+        c_rust, _ = self._chat([{"role": "user", "content": "Write Rust add"}], stream=False)
+        self.assertIn("pub fn add", c_rust)
+        # Probe used gate_mode=15 (7 | 8 = Write+Skill on empty store); replay used magic=0x7 slot=1
+        probe_ctrl = self.mock.requests[-2]["fok_ctrl"] & 0xFFFFFFFF
+        replay_ctrl = self.mock.requests[-1]["fok_ctrl"] & 0xFFFFFFFF
+        self.assertEqual((probe_ctrl >> 20) & 0xF, 15)
+        self.assertEqual((replay_ctrl >> 28) & 0xF, 0x7)
+        self.assertEqual((replay_ctrl >> 16) & 0x3, 1)
+
+        # 2. Pass-0 GPU emits <|unused_200026|> (Three.js -> Slot 2, scale=0.8)
+        self.mock.enqueue({"deltas": [{"content": "<|unused_200026|>"}]})
+        self.mock.enqueue({"deltas": [{"content": "const scene = new THREE.Scene();"}]})
+        c_3d, _ = self._chat([{"role": "user", "content": "Three.js voxel"}], stream=True)
+        self.assertIn("THREE.Scene", c_3d)
+        replay_3d = self.mock.requests[-1]["fok_ctrl"] & 0xFFFFFFFF
+        self.assertEqual((replay_3d >> 16) & 0x3, 2)
+        self.assertEqual(replay_3d & 0x1FFF, int(round(0.8 * 256.0)))
+
+        # 3. X-Fok-Skill: off suppresses GPU skill bit (gate_mode=7, not 15) and strips leading <|content_thinking|>
+        self.mock.enqueue({"deltas": [{"reasoning_content": "<|content_thinking|>Thinking..."}, {"content": "Iron oxide."}]})
+        req = urllib.request.Request(
+            f"{self.proxy_url}/v1/chat/completions",
+            data=json.dumps({
+                "model": "inkling-fok-memory",
+                "messages": [{"role": "user", "content": "How does iron rust?"}],
+                "stream": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Fok-Skill": "off"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        msg = obj["choices"][0]["message"]
+        self.assertEqual(msg["content"], "Iron oxide.")
+        self.assertEqual(msg["reasoning_content"], "Thinking...")
+        off_ctrl = self.mock.requests[-1]["fok_ctrl"] & 0xFFFFFFFF
+        self.assertEqual((off_ctrl >> 20) & 0xF, 7)
+
+        # 4. Explicit X-Fok-Skill: z3 header dispatches to Slot 3
+        self.mock.enqueue({"deltas": [{"content": "normal"}]})
+        self.mock.enqueue({"deltas": [{"content": "from z3 import Solver"}]})
+        req_z3 = urllib.request.Request(
+            f"{self.proxy_url}/v1/chat/completions",
+            data=json.dumps({
+                "model": "inkling-fok-memory",
+                "messages": [{"role": "user", "content": "Solve constraints"}],
+                "stream": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Fok-Skill": "z3"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_z3, timeout=10) as resp:
+            obj_z3 = json.loads(resp.read().decode("utf-8"))
+        self.assertIn("from z3 import Solver", obj_z3["choices"][0]["message"]["content"])
+        z3_ctrl = self.mock.requests[-1]["fok_ctrl"] & 0xFFFFFFFF
+        self.assertEqual((z3_ctrl >> 16) & 0x3, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
