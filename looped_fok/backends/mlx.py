@@ -524,12 +524,109 @@ class MLXBackend(FOKBackend):
             supports_sentinel_protocol=False,
             supports_multimodal=True,
             supports_prefix_cache=True,
+            supports_hot_swap=bool(self.sidecars is not None),
             extra={
                 "model_path": self.model_path,
                 "slots": self.sidecars.num_slots if self.sidecars else 0,
+                "max_slots": 32,
                 "skill_probes": bool(self.sidecars and self.sidecars.skill_probe_w is not None),
             },
         )
+
+    def hot_swap_slot(
+        self,
+        slot: int,
+        *,
+        name: str,
+        wg: Any,
+        wu: Any,
+        wd: Any,
+        probe_w: Any | None = None,
+        probe_b: float | None = None,
+        scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Hot-swap a Post-Coda SwiGLU cartridge & Pass-0 probe directly in unified Metal GPU RAM (<15ms)."""
+        mx = _require_mlx()[0]
+        if self.sidecars is None:
+            raise RuntimeError("MLXBackend has no FOK sidecars loaded; pass --fok-bank to enable hot-swap.")
+        if slot < 1 or slot >= 32:
+            raise ValueError(f"MLX hot-swap slot must be in 1..31, got {slot}")
+
+        wg_np = np.asarray(wg, dtype=np.float32)
+        wu_np = np.asarray(wu, dtype=np.float32)
+        wd_np = np.asarray(wd, dtype=np.float32)
+        h = int(wg_np.shape[0])
+
+        t0 = time.perf_counter()
+        with self._gpu_lock:
+            sc = self.sidecars
+            cur_slots = sc.num_slots
+            cur_h = sc.adapter_hidden or h
+            if h != cur_h:
+                raise ValueError(f"Adapter hidden dim {h} != active bank hidden dim {cur_h}")
+            new_slots = max(cur_slots, slot + 1)
+
+            if sc.ad_wg is None:
+                bank_wg = np.zeros((new_slots, cur_h, 2304), dtype=np.float32)
+                bank_wu = np.zeros((new_slots, cur_h, 2304), dtype=np.float32)
+                bank_wd = np.zeros((new_slots, 2304, cur_h), dtype=np.float32)
+            else:
+                old_wg = np.array(sc.ad_wg, dtype=np.float32)
+                old_wu = np.array(sc.ad_wu, dtype=np.float32)
+                old_wd = np.array(sc.ad_wd, dtype=np.float32)
+                if new_slots > cur_slots:
+                    bank_wg = np.zeros((new_slots, cur_h, 2304), dtype=np.float32)
+                    bank_wu = np.zeros((new_slots, cur_h, 2304), dtype=np.float32)
+                    bank_wd = np.zeros((new_slots, 2304, cur_h), dtype=np.float32)
+                    bank_wg[:cur_slots] = old_wg
+                    bank_wu[:cur_slots] = old_wu
+                    bank_wd[:cur_slots] = old_wd
+                else:
+                    bank_wg, bank_wu, bank_wd = old_wg, old_wu, old_wd
+
+            bank_wg[slot] = wg_np
+            bank_wu[slot] = wu_np
+            bank_wd[slot] = wd_np
+            sc.ad_wg = mx.array(bank_wg, dtype=mx.float32)
+            sc.ad_wu = mx.array(bank_wu, dtype=mx.float32)
+            sc.ad_wd = mx.array(bank_wd, dtype=mx.float32)
+            sc.num_slots = new_slots
+            sc.adapter_hidden = cur_h
+
+            # Update Pass-0 skill probes (indexed by slot - 1)
+            k_needed = new_slots - 1
+            if sc.skill_probe_w is None or sc.skill_probe_b is None:
+                pw_all = np.zeros((k_needed, 4608), dtype=np.float32)
+                pb_all = np.full((k_needed,), -10.0, dtype=np.float32)
+            else:
+                old_pw = np.array(sc.skill_probe_w, dtype=np.float32)
+                old_pb = np.array(sc.skill_probe_b, dtype=np.float32)
+                if k_needed > old_pw.shape[0]:
+                    pw_all = np.zeros((k_needed, 4608), dtype=np.float32)
+                    pb_all = np.full((k_needed,), -10.0, dtype=np.float32)
+                    pw_all[: old_pw.shape[0]] = old_pw
+                    pb_all[: old_pb.shape[0]] = old_pb
+                else:
+                    pw_all, pb_all = old_pw, old_pb
+
+            if probe_w is not None and probe_b is not None:
+                pw_all[slot - 1] = np.asarray(probe_w, dtype=np.float32).reshape(4608)
+                pb_all[slot - 1] = float(probe_b)
+            else:
+                pw_all[slot - 1] = 0.0
+                pb_all[slot - 1] = -10.0
+
+            sc.skill_probe_w = mx.array(pw_all, dtype=mx.float32)
+            sc.skill_probe_b = mx.array(pb_all, dtype=mx.float32)
+            mx.eval(sc.ad_wg, sc.ad_wu, sc.ad_wd, sc.skill_probe_w, sc.skill_probe_b)
+
+        return {
+            "mode": "mlx_in_memory",
+            "slot": slot,
+            "name": name,
+            "num_slots": new_slots,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
     def health(self, timeout: float = 5.0) -> dict[str, Any]:
         mx = _require_mlx()[0]

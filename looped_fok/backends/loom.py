@@ -23,9 +23,12 @@ import hashlib
 import http.client
 import json
 import logging
+import os
+import shutil
 import ssl
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
@@ -249,6 +252,7 @@ class LoomBackend(FOKBackend):
         timeout: float = 1800.0,
         enable_checkpoints: bool = True,
         busy_retry_timeout_s: float = 2.0,
+        deploy_json: str | Path | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -257,6 +261,8 @@ class LoomBackend(FOKBackend):
         self.scope = scope
         self.timeout = timeout
         self.busy_retry_timeout_s = max(0.0, float(busy_retry_timeout_s))
+        self.deploy_json = Path(deploy_json).expanduser() if deploy_json else None
+        self._swap_lock = threading.Lock()
         parsed = urlparse(self.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"Invalid upstream Loom URL: {base_url!r}")
@@ -280,17 +286,21 @@ class LoomBackend(FOKBackend):
         self._checkpoints_supported: bool | None = None if enable_checkpoints else False
 
     def capabilities(self) -> BackendCapabilities:
+        can_swap = bool(self.deploy_json is not None and self.deploy_json.exists())
         return BackendCapabilities(
             name="loom",
             supports_native_skill_activation=False,
             supports_sentinel_protocol=True,
             supports_multimodal=True,
             supports_prefix_cache=True,
+            supports_hot_swap=can_swap,
             extra={
                 "base_url": self.base_url,
                 "model": self.model,
                 "scope": self.scope,
                 "checkpoints_supported": self._checkpoints_supported,
+                "max_slots": 4,
+                "deploy_json": str(self.deploy_json) if self.deploy_json else None,
             },
         )
 
@@ -674,6 +684,158 @@ class LoomBackend(FOKBackend):
         if status >= 400:
             raise UpstreamHTTPError(status, raw)
         return json.loads(raw)
+
+    def _loom_json_request(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
+        conn = self._connect(timeout=timeout)
+        try:
+            payload = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Accept": "application/json", "Connection": "close"}
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+            conn.request(method, f"{self._base_path}{path}", body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "ignore")
+            status = resp.status
+            resp.close()
+        finally:
+            conn.close()
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except Exception:
+            parsed = {"raw": raw}
+        return status, parsed
+
+    def hot_swap_slot(
+        self,
+        slot: int,
+        *,
+        name: str,
+        wg: Any,
+        wu: Any,
+        wd: Any,
+        probe_w: Any | None = None,
+        probe_b: float | None = None,
+        scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Live GPU hot-swap of Slot `slot` (1..3) on Loom 0.3.0 via zero-restart unregister -> register (~2.8s)."""
+        import gguf
+        import numpy as np
+
+        if self.deploy_json is None or not self.deploy_json.exists():
+            raise RuntimeError("LoomBackend hot-swap requires `deploy_json` pointing to the active Loom deployment JSON.")
+        if slot not in (1, 2, 3):
+            raise ValueError(f"Loom 4-slot bank supports hot-swapping slots 1..3 (Slot 0 is Memory); got {slot}")
+
+        t0 = time.perf_counter()
+        with self._swap_lock:
+            dep = json.loads(self.deploy_json.read_text(encoding="utf-8"))
+            model_json_path = Path(dep["model"]["path"])
+            if not model_json_path.is_absolute():
+                model_json_path = (self.deploy_json.parent / model_json_path).resolve()
+            pkg_dir = model_json_path.parent
+            bank_path = pkg_dir / "fok_coda_adapter.gguf"
+            if not bank_path.exists():
+                raise FileNotFoundError(f"Missing 4-slot adapter bank at {bank_path}")
+
+            # One-time safety backup of the original Stage H bank before first mutation
+            orig_backup = pkg_dir / "fok_coda_adapter.gguf.orig"
+            if not orig_backup.exists():
+                shutil.copy2(bank_path.resolve(), orig_backup)
+
+            # Read current 4-slot tensors & 3 skill probes
+            reader = gguf.GGUFReader(str(bank_path))
+            tmap = {ten.name: np.array(ten.data, dtype=np.float32).copy() for ten in reader.tensors}
+            bank_wg = tmap["fok.ad_wg"]
+            bank_wu = tmap["fok.ad_wu"]
+            bank_wd = tmap["fok.ad_wd"]
+            if bank_wg.shape[0] != 4:
+                raise ValueError(f"Expected 4-slot bank in {bank_path}, got shape {bank_wg.shape}")
+            sp_w = tmap.get("fok.skill_probe_w", np.zeros((3, 4608), dtype=np.float32))
+            sp_b = tmap.get("fok.skill_probe_b", np.full((3,), -10.0, dtype=np.float32))
+
+            # Patch target slot weights & Pass-0 probe
+            bank_wg[slot] = np.asarray(wg, dtype=np.float32)
+            bank_wu[slot] = np.asarray(wu, dtype=np.float32)
+            bank_wd[slot] = np.asarray(wd, dtype=np.float32)
+            if probe_w is not None and probe_b is not None:
+                sp_w[slot - 1] = np.asarray(probe_w, dtype=np.float32).reshape(4608)
+                sp_b[slot - 1] = float(probe_b)
+            else:
+                sp_w[slot - 1] = 0.0
+                sp_b[slot - 1] = -10.0
+
+            # Write new 4-slot bank atomically (replacing symlink if present with local file)
+            tmp_bank = pkg_dir / f".fok_coda_adapter.swap.{os.getpid()}.tmp"
+            writer = gguf.GGUFWriter(str(tmp_bank), "inkling2_fok_coda_adapter")
+            writer.add_string("fok_adapter.kind", "swiglu_post_coda_4slot_hotswap_h1024")
+            writer.add_uint32("fok_adapter.d_model", 2304)
+            writer.add_uint32("fok_adapter.hidden", int(bank_wg.shape[1]))
+            writer.add_uint32("fok_adapter.num_slots", 4)
+            writer.add_uint32("fok_adapter.num_skill_probes", 3)
+            writer.add_tensor("fok.ad_wg", np.ascontiguousarray(bank_wg, dtype=np.float32))
+            writer.add_tensor("fok.ad_wu", np.ascontiguousarray(bank_wu, dtype=np.float32))
+            writer.add_tensor("fok.ad_wd", np.ascontiguousarray(bank_wd, dtype=np.float32))
+            writer.add_tensor("fok.skill_probe_w", np.ascontiguousarray(sp_w, dtype=np.float32))
+            writer.add_tensor("fok.skill_probe_b", np.ascontiguousarray(sp_b, dtype=np.float32))
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            os.replace(tmp_bank, bank_path)
+            pack_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            # Live zero-restart reload in loom-serve: drain+unregister -> re-register (reuses compiled kernels!)
+            t_reload = time.perf_counter()
+            u_code, u_res = self._loom_json_request(
+                "POST",
+                "/v1/models/unregister",
+                {"model": self.model, "mode": "drain"},
+                timeout=30.0,
+            )
+            if u_code not in (200, 202, 404):
+                raise RuntimeError(f"Loom unregister failed ({u_code}): {u_res}")
+
+            for _ in range(100):
+                _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
+                if not any(d.get("id") == self.model for d in (st.get("data") or [])):
+                    break
+                time.sleep(0.05)
+
+            dep_reg = dict(dep)
+            dep_reg["name"] = self.model
+            r_code, r_res = self._loom_json_request("POST", "/v1/models/register", dep_reg, timeout=30.0)
+            if r_code not in (200, 202):
+                raise RuntimeError(f"Loom register failed ({r_code}): {r_res}")
+
+            ready = False
+            last_entry: dict[str, Any] | None = None
+            for _ in range(240):
+                _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
+                last_entry = next((d for d in (st.get("data") or []) if d.get("id") == self.model), None)
+                reg = (last_entry or {}).get("loom", {}).get("registration")
+                if reg == "ready":
+                    ready = True
+                    break
+                if reg in ("failed", "removing"):
+                    raise RuntimeError(f"Loom hot-swap registration failed: {last_entry}")
+                time.sleep(0.15)
+            if not ready:
+                raise TimeoutError(f"Timed out waiting for Loom model {self.model!r} to become ready: {last_entry}")
+
+            # Reset local checkpoint/session tracking after Loom model reload
+            with self._session_lock:
+                self._session_msg_counts.clear()
+                self._pending_checkpoints.clear()
+
+            reload_ms = round((time.perf_counter() - t_reload) * 1000.0, 1)
+            return {
+                "mode": "loom_zero_restart_reload",
+                "slot": slot,
+                "name": name,
+                "pack_ms": pack_ms,
+                "reload_ms": reload_ms,
+                "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
 
     def close(self) -> None:
         self._sweep_stale_checkpoints(max_age_s=-1.0)

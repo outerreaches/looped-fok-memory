@@ -224,6 +224,44 @@ body::after {
 }
 .slot-desc { margin-top: 3px; font-size: 10.5px; color: var(--metal); }
 .slot-count { font-weight: 700; font-size: 13px; color: var(--bone); font-variant-numeric: tabular-nums; }
+.slot-ctrl { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 10px; color: var(--ash); }
+.slot-slider { flex: 1; accent-color: var(--cyan); cursor: pointer; height: 4px; }
+.slot-mem .slot-slider { accent-color: var(--green); }
+.cart-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px dashed var(--graphite);
+}
+.cart-btn {
+  background: var(--ink); border: 1px solid var(--graphite); color: var(--bone);
+  font-family: inherit; font-size: 10px; letter-spacing: 1px; padding: 3px 7px;
+  cursor: pointer; text-transform: uppercase;
+}
+.cart-btn:hover { border-color: var(--amber); color: var(--amber); }
+.cart-btn.on { border-color: var(--cyan); color: var(--cyan); background: rgba(0,200,255,0.08); }
+.cart-btn.ref-on { border-color: var(--green); color: var(--green); background: rgba(57,255,106,0.08); }
+.cart-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.cart-sel {
+  background: var(--ink); border: 1px solid var(--graphite); color: var(--amber);
+  font-family: inherit; font-size: 10px; padding: 2px 5px; text-transform: uppercase;
+}
+.cart-msg { font-size: 10px; color: var(--cyan); min-height: 13px; margin-bottom: 5px; letter-spacing: 0.6px; }
+.shelf-hdr {
+  margin-top: 10px; padding-top: 6px; border-top: 1px dashed var(--graphite);
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 10px; color: var(--amber); letter-spacing: 1.2px;
+}
+.shelf-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; max-height: 230px; overflow-y: auto; }
+.shelf-item {
+  border: 1px solid var(--graphite); background: rgba(15,18,22,0.75);
+  padding: 6px 8px; font-size: 10.5px;
+}
+.shelf-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.shelf-name { font-weight: 700; color: var(--bone); letter-spacing: 0.8px; text-transform: uppercase; }
+.shelf-kind { font-size: 9.5px; padding: 1px 5px; border: 1px solid var(--graphite); color: var(--ash); text-transform: uppercase; }
+.shelf-kind.k-hybrid { border-color: var(--cyan); color: var(--cyan); }
+.shelf-kind.k-skill, .shelf-kind.k-style { border-color: var(--amber); color: var(--amber); }
+.shelf-kind.k-reference_only { border-color: var(--green); color: var(--green); }
+.shelf-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 5px; }
 
 /* Center Flow Canvas */
 .flow-wrap {
@@ -420,7 +458,20 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
       </div>
       <div class="panel-body">
         <div class="bank-meta" id="bankMeta"></div>
+        <div class="cart-bar">
+          <button class="cart-btn" id="btnToggleSkills">SKILLS: --</button>
+          <select class="cart-sel" id="selPinSkill" title="Pin a GPU skill slot or use Pass-0 Auto">
+            <option value="auto">ROUTE: AUTO PASS-0</option>
+          </select>
+          <button class="cart-btn" id="btnRescanCart" title="Rescan .fokpkg cartridge folder">RESCAN</button>
+        </div>
+        <div class="cart-msg" id="cartMsg"></div>
         <div class="slot-list" id="slotList"></div>
+        <div class="shelf-hdr">
+          <span>.FOKPKG V2 SHELF</span>
+          <span id="shelfCount">0 BUNDLES</span>
+        </div>
+        <div class="shelf-list" id="shelfList"></div>
       </div>
     </div>
 
@@ -931,6 +982,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
 
     const caps = [
       [eng.supports_native_skill_activation ? '0-REPLAY IN-PASS SKILLS' : 'SENTINEL SKILL GATE', eng.supports_native_skill_activation ? 'cyan' : 'on'],
+      ['HOT-SWAP GPU', eng.supports_hot_swap ? 'cyan' : ''],
       ['KV PREFIX CACHE', eng.supports_prefix_cache ? 'on' : ''],
       ['AUTO-LEARN', snap.auto_learn ? 'on' : ''],
       ['MULTIMODAL PASSTHROUGH', eng.supports_multimodal ? 'on' : ''],
@@ -940,40 +992,102 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
       ([lbl, cls]) => `<span class="cap-pill ${cls}">${esc(lbl)}</span>`
     ).join('');
 
-    // Left: Cartridge Bay
-    document.getElementById('skillsStatus').textContent = snap.enable_skills ? 'STAGE H ARMED' : 'SKILLS STANDBY';
+    // Left: Cartridge Bay + Hot-Swap Shelf
+    const cart = snap.cartridges || {};
+    document.getElementById('skillsStatus').textContent = cart.swap_in_progress
+      ? 'SWAPPING GPU...'
+      : (snap.enable_skills ? 'STAGE H ARMED' : 'SKILLS STANDBY');
     document.getElementById('bankMeta').innerHTML =
       `<span>BANK: ${esc((man.name || 'DEFAULT').toUpperCase())}</span><span>α=${man.alpha ?? 0.35} · ${esc((man.reader || 'mlp').toUpperCase())} · S=${man.scope ?? 6}</span>`;
 
+    const btnSk = document.getElementById('btnToggleSkills');
+    btnSk.textContent = snap.enable_skills ? 'SKILLS: ARMED' : 'SKILLS: STANDBY';
+    btnSk.className = 'cart-btn' + (snap.enable_skills ? ' on' : '');
+
+    const slots = (man.slots || []).slice().sort((a, b) => a.slot - b.slot);
+    const selPin = document.getElementById('selPinSkill');
+    const curPin = cart.pinned_skill || 'auto';
+    if (document.activeElement !== selPin) {
+      const pinOpts = [
+        '<option value="auto">ROUTE: AUTO PASS-0</option>',
+        '<option value="off">ROUTE: SKILLS OFF</option>',
+        ...slots.filter((s) => s.slot > 0).map((s) => `<option value="${esc(s.name)}">PIN: S${s.slot} ${esc(s.name.toUpperCase())}</option>`),
+      ];
+      selPin.innerHTML = pinOpts.join('');
+      selPin.value = curPin;
+    }
+
     const lastTurn = turns.length ? turns[turns.length - 1] : null;
     const skCounts = tel.skill_dispatches || {};
-    const slots = (man.slots || []).slice().sort((a, b) => a.slot - b.slot);
-    document.getElementById('slotList').innerHTML = slots.map((sp) => {
-      const isMem = sp.name === 'memory';
-      const active = isMem ? true : !!snap.enable_skills;
-      const count = isMem ? (tel.memory_slot_dispatches || 0) : (skCounts[sp.name] || 0);
-      const isHot = lastTurn && (
-        (isMem && (lastTurn.did_read || lastTurn.did_write)) ||
-        (!isMem && lastTurn.skill === sp.name)
-      );
-      const cls = ['slot-card', isMem ? 'slot-mem' : 'slot-skill', !active ? 'slot-off' : '', isHot ? 'slot-hot' : ''].join(' ');
-      const routeTag = isMem
-        ? 'MEM ACTIVE (R|W)'
-        : (eng.supports_native_skill_activation ? 'PASS-0 IN-PASS' : (sp.sentinel_token || 'HEADER ONLY'));
+    const mountedRefSet = new Set((cart.mounted_references || []).map((r) => r.name));
+    const slotListEl = document.getElementById('slotList');
+    if (!slotListEl.querySelector('input:focus, input:active')) {
+      slotListEl.innerHTML = slots.map((sp) => {
+        const isMem = sp.name === 'memory';
+        const active = isMem ? true : !!snap.enable_skills;
+        const count = isMem ? (tel.memory_slot_dispatches || 0) : (skCounts[sp.name] || 0);
+        const isHot = lastTurn && (
+          (isMem && (lastTurn.did_read || lastTurn.did_write)) ||
+          (!isMem && lastTurn.skill === sp.name)
+        );
+        const cls = ['slot-card', isMem ? 'slot-mem' : 'slot-skill', !active ? 'slot-off' : '', isHot ? 'slot-hot' : ''].join(' ');
+        const routeTag = isMem
+          ? 'MEM ACTIVE (R|W)'
+          : (eng.supports_native_skill_activation ? 'PASS-0 IN-PASS' : (sp.sentinel_token || 'HEADER ONLY'));
+        const refTag = mountedRefSet.has(sp.name) ? ' · +REF' : '';
+        const scVal = Number(sp.scale ?? 1).toFixed(2);
+        return `
+          <div class="${cls}">
+            <div class="slot-top">
+              <span class="slot-name">${esc(sp.name)}${refTag ? `<span style="color:var(--green);font-size:9px;margin-left:5px;">+REF</span>` : ''}</span>
+              <span class="slot-num">SLOT ${sp.slot}</span>
+            </div>
+            <div class="slot-stats">
+              <span>SCALE <b id="scLbl_${sp.slot}">${scVal}×</b> · ${esc(routeTag)}</span>
+              <span class="slot-count">${count} HIT${count === 1 ? '' : 'S'}</span>
+            </div>
+            <div class="slot-ctrl">
+              <span>0.0</span>
+              <input type="range" class="slot-slider" min="0" max="1.15" step="0.05" value="${scVal}" data-slot="${sp.slot}" />
+              <span>1.15</span>
+            </div>
+            ${sp.description ? `<div class="slot-desc">${esc(sp.description)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
+    const shelf = cart.shelf || [];
+    document.getElementById('shelfCount').textContent = `${shelf.length} BUNDLE${shelf.length === 1 ? '' : 'S'}`;
+    const canHotSwap = !!cart.supports_hot_swap && !cart.swap_in_progress;
+    const shelfEl = document.getElementById('shelfList');
+    shelfEl.innerHTML = shelf.length ? shelf.map((c) => {
+      const sz = c.size_bytes >= 1048576 ? `${(c.size_bytes / 1048576).toFixed(1)} MB` : `${(c.size_bytes / 1024).toFixed(1)} KB`;
+      const loadedBadge = c.gpu_slot ? `<span style="color:var(--cyan);margin-left:5px;">[S${c.gpu_slot}]</span>` : '';
+      const refBadge = c.ref_mounted ? `<span style="color:var(--green);margin-left:5px;">[REF:${c.ref_cards}]</span>` : '';
+      let btns = '';
+      if (c.has_memories) {
+        btns += c.ref_mounted
+          ? `<button class="cart-btn ref-on" data-act="unmount-ref" data-name="${esc(c.name)}">UNMOUNT REF</button>`
+          : `<button class="cart-btn" data-act="mount-ref" data-name="${esc(c.name)}">MOUNT REF</button>`;
+      }
+      if (c.has_adapter) {
+        for (const s of [1, 2, 3]) {
+          const isHere = c.gpu_slot === s;
+          btns += `<button class="cart-btn ${isHere ? 'on' : ''}" ${canHotSwap ? '' : 'disabled'} data-act="swap-slot" data-name="${esc(c.name)}" data-slot="${s}" data-scale="${c.recommended_scale}">→ S${s}</button>`;
+        }
+      }
       return `
-        <div class="${cls}">
-          <div class="slot-top">
-            <span class="slot-name">${esc(sp.name)}</span>
-            <span class="slot-num">SLOT ${sp.slot}</span>
+        <div class="shelf-item">
+          <div class="shelf-top">
+            <span class="shelf-name">${esc(c.name)}${loadedBadge}${refBadge}</span>
+            <span class="shelf-kind k-${esc(c.kind)}">${esc(c.kind.replace('_', ' '))} · ${sz}</span>
           </div>
-          <div class="slot-stats">
-            <span>SCALE ${Number(sp.scale ?? 1).toFixed(2)}× · ${esc(routeTag)}</span>
-            <span class="slot-count">${count} HIT${count === 1 ? '' : 'S'}</span>
-          </div>
-          ${sp.description ? `<div class="slot-desc">${esc(sp.description)}</div>` : ''}
+          ${c.description ? `<div class="slot-desc">${esc(c.description)}</div>` : ''}
+          <div class="shelf-actions">${btns || '<span style="color:var(--red)">UNVERIFIED</span>'}</div>
         </div>
       `;
-    }).join('');
+    }).join('') : '<div class="empty">NO .FOKPKG BUNDLES IN CARTRIDGE DIR</div>';
 
     // Left: Recent Writes
     document.getElementById('pendingWritesBadge').textContent = `PENDING ${snap.pending_writes || 0}`;
@@ -1217,6 +1331,112 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
     document.getElementById('addVal').value = '';
     document.getElementById('addTags').value = '';
     fetchSnapshot();
+  });
+
+  // Cartridge Bay Live Event Handlers (Toggle, Pin, Scale Sliders, Hot-Swap Shelf)
+  function setCartMsg(msg, isErr = false) {
+    const el = document.getElementById('cartMsg');
+    el.style.color = isErr ? 'var(--red)' : 'var(--cyan)';
+    el.textContent = msg;
+  }
+
+  document.getElementById('btnToggleSkills').addEventListener('click', async () => {
+    const cur = !!(state.snap && state.snap.enable_skills);
+    setCartMsg(cur ? 'DISARMING SKILLS...' : 'ARMING SKILLS...');
+    const r = await fetch('/fok/cartridges/config', {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ enable_skills: !cur }),
+    });
+    if (!r.ok) { setCartMsg('ERR: ' + (await r.text()), true); return; }
+    setCartMsg(!cur ? 'STAGE H SKILLS ARMED' : 'SKILLS ON STANDBY');
+    fetchSnapshot();
+  });
+
+  document.getElementById('selPinSkill').addEventListener('change', async (e) => {
+    const val = e.target.value;
+    setCartMsg(`SETTING ROUTE -> ${val.toUpperCase()}...`);
+    const r = await fetch('/fok/cartridges/config', {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ pinned_skill: val }),
+    });
+    if (!r.ok) { setCartMsg('ERR: ' + (await r.text()), true); return; }
+    setCartMsg(`ROUTE ACTIVE: ${val.toUpperCase()}`);
+    fetchSnapshot();
+  });
+
+  document.getElementById('btnRescanCart').addEventListener('click', async () => {
+    setCartMsg('RESCANNING .FOKPKG SHELF...');
+    const r = await fetch('/fok/cartridges/rescan', { method: 'POST', headers: authHeaders() });
+    if (!r.ok) { setCartMsg('ERR: ' + (await r.text()), true); return; }
+    const d = await r.json();
+    setCartMsg(`VERIFIED ${d.count} .FOKPKG BUNDLE(S)`);
+    fetchSnapshot();
+  });
+
+  document.getElementById('slotList').addEventListener('input', (e) => {
+    if (e.target.classList.contains('slot-slider')) {
+      const lbl = document.getElementById('scLbl_' + e.target.dataset.slot);
+      if (lbl) lbl.textContent = Number(e.target.value).toFixed(2) + '×';
+    }
+  });
+
+  document.getElementById('slotList').addEventListener('change', async (e) => {
+    if (!e.target.classList.contains('slot-slider')) return;
+    const sl = e.target.dataset.slot;
+    const val = Number(e.target.value);
+    const r = await fetch('/fok/cartridges/config', {
+      method: 'PATCH',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ slot_scales: { [sl]: val } }),
+    });
+    if (!r.ok) { setCartMsg('SCALE ERR: ' + (await r.text()), true); return; }
+    setCartMsg(`SLOT ${sl} SCALE -> ${val.toFixed(2)}×`);
+    fetchSnapshot();
+  });
+
+  document.getElementById('shelfList').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const name = btn.dataset.name;
+    if (act === 'mount-ref') {
+      setCartMsg(`MOUNTING REF: ${name.toUpperCase()}...`);
+      const r = await fetch('/fok/cartridges/mount', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name }),
+      });
+      if (!r.ok) { setCartMsg('MOUNT ERR: ' + (await r.text()), true); return; }
+      const d = await r.json();
+      setCartMsg(`MOUNTED ${name.toUpperCase()} (${d.result.cards} CARDS)`);
+      fetchSnapshot();
+    } else if (act === 'unmount-ref') {
+      setCartMsg(`UNMOUNTING REF: ${name.toUpperCase()}...`);
+      const r = await fetch('/fok/cartridges/unmount', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name }),
+      });
+      if (!r.ok) { setCartMsg('UNMOUNT ERR: ' + (await r.text()), true); return; }
+      setCartMsg(`UNMOUNTED ${name.toUpperCase()}`);
+      fetchSnapshot();
+    } else if (act === 'swap-slot') {
+      const slot = Number(btn.dataset.slot);
+      const scale = Number(btn.dataset.scale || 0.8);
+      setCartMsg(`HOT-SWAPPING ${name.toUpperCase()} -> SLOT ${slot} (~3S)...`);
+      btn.disabled = true;
+      const r = await fetch('/fok/cartridges/mount', {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ name, slot, scale }),
+      });
+      if (!r.ok) { setCartMsg('SWAP ERR: ' + (await r.text()), true); fetchSnapshot(); return; }
+      const d = await r.json();
+      setCartMsg(`SWAPPED ${name.toUpperCase()} -> S${slot} IN ${d.result.elapsed_ms}MS!`);
+      fetchSnapshot();
+    }
   });
 
   document.getElementById('btnPoll').addEventListener('click', () => {

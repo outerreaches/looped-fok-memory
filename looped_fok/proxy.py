@@ -51,6 +51,7 @@ from .backends import (
     strip_leading_thinking_tag,
 )
 from .backends.loom import inspect_skill_token as _inspect_skill_token_manifest
+from .cartridges import CartridgeManager
 from .client import EXTRACTOR_SYS
 from .manifest import BankManifest, SkillSlotSpec, load_config_file
 from .sqlite_store import SQLiteMemoryStore
@@ -436,6 +437,7 @@ class FOKProxyState:
         auto_learn: bool = True,
         auto_learn_min_tools: int = 2,
         auto_learn_min_chars: int = 240,
+        cartridge_dir: str | Path | None = None,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.upstream_model = upstream_model
@@ -504,6 +506,11 @@ class FOKProxyState:
         self._write_threads: list[threading.Thread] = []
         self._id_lock = threading.Lock()
         self._next_id = max_num + 1
+        self.cartridges = CartridgeManager(
+            manifest=self.manifest,
+            cartridge_dir=cartridge_dir,
+            backend=self.backend,
+        )
 
     def begin_pending_write(self) -> None:
         with self._pending_cond:
@@ -528,6 +535,7 @@ class FOKProxyState:
 
     def close(self) -> None:
         self.drain_pending_writes()
+        self.cartridges.close()
         if hasattr(self.store, "checkpoint"):
             self.store.checkpoint()
         if hasattr(self.store, "close"):
@@ -939,10 +947,16 @@ def make_handler(state: FOKProxyState):
                         "supports_native_skill_activation": caps.supports_native_skill_activation,
                         "supports_multimodal": caps.supports_multimodal,
                         "supports_prefix_cache": caps.supports_prefix_cache,
+                        "supports_hot_swap": caps.supports_hot_swap,
                     },
                     "manifest": state.manifest.to_dict(),
+                    "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills),
                     "telemetry": state.telemetry.snapshot(),
                 })
+                return
+
+            if parsed.path == "/fok/cartridges":
+                self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills))
                 return
 
             if parsed.path == "/fok/dashboard/snapshot":
@@ -987,9 +1001,11 @@ def make_handler(state: FOKProxyState):
                         "supports_sentinel_protocol": caps.supports_sentinel_protocol,
                         "supports_multimodal": caps.supports_multimodal,
                         "supports_prefix_cache": caps.supports_prefix_cache,
+                        "supports_hot_swap": caps.supports_hot_swap,
                         "extra": caps.extra,
                     },
                     "manifest": state.manifest.to_dict(),
+                    "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills),
                     "telemetry": state.telemetry.snapshot(),
                     "memory_summary": {
                         "total_active": len(mem_list),
@@ -1068,6 +1084,27 @@ def make_handler(state: FOKProxyState):
         def do_PATCH(self) -> None:
             parsed = urlparse(self.path)
             if not self._check_auth(parsed.path):
+                return
+            if parsed.path == "/fok/cartridges/config":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    if "enable_skills" in body:
+                        state.enable_skills = bool(body["enable_skills"])
+                    if "pinned_skill" in body:
+                        state.cartridges.set_pinned_skill(body["pinned_skill"])
+                    if isinstance(body.get("slot_scales"), dict):
+                        for k_sl, sc_v in body["slot_scales"].items():
+                            sl_key: int | str = int(k_sl) if str(k_sl).isdigit() else str(k_sl)
+                            res_sc = state.cartridges.set_slot_scale(sl_key, float(sc_v))
+                            if res_sc["slot"] == state.memory_slot_id:
+                                state.memory_slot_scale = float(res_sc["scale"])
+                    self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills))
+                except KeyError as e:
+                    self._send_json(404, {"error": str(e)})
+                except (ValueError, TypeError) as e:
+                    self._send_json(400, {"error": str(e)})
                 return
             if not parsed.path.startswith("/fok/memories/"):
                 self._send_json(404, {"error": "not_found"})
@@ -1316,6 +1353,53 @@ def make_handler(state: FOKProxyState):
             if parsed.path == "/fok/memories":
                 self._handle_post_memory()
                 return
+            if parsed.path == "/fok/cartridges/rescan":
+                items = state.cartridges.rescan()
+                self._send_json(200, {"count": len(items), "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills)})
+                return
+            if parsed.path == "/fok/cartridges/mount":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    self._send_json(400, {"error": "name is required"})
+                    return
+                slot_raw = body.get("slot")
+                scale_raw = body.get("scale")
+                try:
+                    if slot_raw is not None:
+                        res = state.cartridges.swap_gpu_slot(
+                            name,
+                            int(slot_raw),
+                            scale=float(scale_raw) if scale_raw is not None else None,
+                        )
+                        # Invalidate health cache so dashboard reflects fresh Loom state immediately
+                        state._health_cache = None
+                    else:
+                        res = state.cartridges.mount_reference(name)
+                    self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills)})
+                except KeyError as e:
+                    self._send_json(404, {"error": str(e)})
+                except (ValueError, TypeError) as e:
+                    self._send_json(400, {"error": str(e)})
+                except NotImplementedError as e:
+                    self._send_json(501, {"error": str(e)})
+                except Exception as e:
+                    LOG.exception("Cartridge mount/swap failed for %s", name)
+                    self._send_json(500, {"error": str(e)})
+                return
+            if parsed.path == "/fok/cartridges/unmount":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                name = str(body.get("name") or "").strip()
+                if not name:
+                    self._send_json(400, {"error": "name is required"})
+                    return
+                res = state.cartridges.unmount_reference(name)
+                self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills)})
+                return
             if parsed.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -1399,7 +1483,10 @@ def make_handler(state: FOKProxyState):
             with state.write_lock:
                 has_mem = state.store.has_active_memories(ctx)
 
-            skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
+            raw_skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
+            pinned_sk = state.cartridges.pinned_skill
+            skill_hdr = raw_skill_hdr if raw_skill_hdr else (pinned_sk or "")
+            explicit_source = "header" if raw_skill_hdr else "pinned"
             explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
             use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and explicit_skill is None and skill_hdr != "memory")
 
@@ -1433,50 +1520,98 @@ def make_handler(state: FOKProxyState):
             if not did_read and not did_write:
                 if explicit_skill is not None:
                     chosen_skill = explicit_skill
-                    skill_source = "header"
+                    skill_source = explicit_source
                 elif gpu_skill is not None:
                     chosen_skill = gpu_skill
+
+            # Query any mounted .fokpkg v2 reference/hybrid cartridges
+            ref_block, ref_meta = state.cartridges.retrieve_reference_context(
+                user_text,
+                active_skill=chosen_skill.name if chosen_skill else None,
+            )
 
             q_prev = "[redacted]" if state.dashboard_redact_queries else user_text.replace("\n", " ").strip()[:80]
             turn_seq = state.telemetry.record_probe(
                 sig.quadrant,
                 sig_ms,
-                chosen_skill.name if chosen_skill else None,
+                chosen_skill.name if chosen_skill else (f"ref:{ref_meta[0]['cartridge']}" if ref_meta else None),
                 did_read=did_read,
                 did_write=did_write,
                 category=routed_cat,
                 skill_slot=chosen_skill.slot if chosen_skill else None,
-                skill_source=skill_source if chosen_skill else None,
-                in_pass=bool(chosen_skill and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
+                skill_source=skill_source if chosen_skill else ("ref_cartridge" if ref_meta else None),
+                in_pass=bool(chosen_skill and not ref_block and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
                 scope=str(write_meta.get("scope", "default")),
                 query_preview=q_prev,
             )
             LOG.info(
-                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s (%.1f ms, has_mem=%s, q=%r)",
+                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s refs=%s (%.1f ms, has_mem=%s, q=%r)",
                 sig.raw_token, int(did_read), int(did_write), routed_cat,
-                chosen_skill.name if chosen_skill else None, sig_ms, has_mem, user_text[:60],
+                chosen_skill.name if chosen_skill else None,
+                [m["cartridge"] for m in ref_meta] if ref_meta else [],
+                sig_ms, has_mem, user_text[:60],
             )
 
-            # Quadrant (0, 0): Native/Replayed Skill Dispatch OR Zero-Copy Silent Passthrough
+            def _with_cartridge_refs(payload_in: dict[str, Any], block: str) -> dict[str, Any]:
+                if not block:
+                    return payload_in
+                out_p = dict(payload_in)
+                msgs_copy = [dict(m) for m in (payload_in.get("messages") or [])]
+                if msgs_copy and msgs_copy[0].get("role") == "system":
+                    old_c = msgs_copy[0].get("content") or ""
+                    if isinstance(old_c, str):
+                        msgs_copy[0]["content"] = (old_c + "\n\n" + block).strip()
+                    else:
+                        msgs_copy.insert(0, {"role": "system", "content": block})
+                else:
+                    msgs_copy.insert(0, {"role": "system", "content": block})
+                out_p["messages"] = msgs_copy
+                return out_p
+
+            # Quadrant (0, 0): Hybrid / Skill Dispatch, Reference-Only Cartridge, OR Zero-Copy Silent Passthrough
             if not did_read and not did_write:
-                if chosen_skill is not None and not (sig.skill_applied_in_pass and skill_source == "pass0_gpu"):
+                if chosen_skill is not None and (bool(ref_block) or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
                     probe.close()
                     t_rep = time.perf_counter()
+                    replay_payload = _with_cartridge_refs(base_payload, ref_block)
                     try:
                         with state.backend.open_adapter_replay(
-                            base_payload,
+                            replay_payload,
                             slot=chosen_skill.slot,
                             scale=chosen_skill.scale,
                         ) as resp_sk:
                             LOG.info(
-                                "FOK Skill Dispatch (%s): skill=%s slot=%d scale=%.2f (probe=%.1f ms, open=%.1f ms, q=%r)",
+                                "FOK Skill/Hybrid Dispatch (%s): skill=%s slot=%d scale=%.2f refs=%s (probe=%.1f ms, open=%.1f ms, q=%r)",
                                 skill_source, chosen_skill.name, chosen_skill.slot, chosen_skill.scale,
+                                [m["cartridge"] for m in ref_meta] if ref_meta else [],
                                 sig_ms, (time.perf_counter() - t_rep) * 1000.0, user_text[:60],
                             )
                             if want_stream:
                                 self._stream_passthrough(resp_sk)
                             else:
                                 self._send_json(200, self._collect_non_stream(resp_sk))
+                    except UpstreamHTTPError as e:
+                        state.telemetry.record_error("upstream")
+                        self._send_json(e.status_code, {"error": e.body})
+                    except Exception as e:
+                        state.telemetry.record_error("upstream")
+                        self._send_json(502, {"error": str(e)})
+                    return
+
+                if ref_block and chosen_skill is None:
+                    probe.close()
+                    ref_payload = _with_cartridge_refs(base_payload, ref_block)
+                    try:
+                        with state.backend.open_passthrough(ref_payload) as resp_ref:
+                            LOG.info(
+                                "FOK Ref-Only Cartridge Dispatch: refs=%s (probe=%.1f ms, q=%r)",
+                                [(m["cartridge"], m["count"]) for m in ref_meta],
+                                sig_ms, user_text[:60],
+                            )
+                            if want_stream:
+                                self._stream_passthrough(resp_ref)
+                            else:
+                                self._send_json(200, self._collect_non_stream(resp_ref))
                     except UpstreamHTTPError as e:
                         state.telemetry.record_error("upstream")
                         self._send_json(e.status_code, {"error": e.body})
@@ -1692,6 +1827,8 @@ def build_proxy_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Ar
     ap.add_argument("--default-temperature", type=float, default=None, help="Fallback temperature when client omits it")
     ap.add_argument("--default-top-p", type=float, default=None, help="Fallback top_p when client omits it")
     ap.add_argument("--enable-skills", action="store_true", help="Enable Multi-Slot Skill Dispatch")
+    ap.add_argument("--cartridge-dir", default=None, help="Directory of hot-swappable .fokpkg v2 cartridge bundles")
+    ap.add_argument("--loom-deploy-json", default=None, help="Active Loom deployment JSON path (enables live zero-restart GPU slot hot-swap)")
     ap.add_argument(
         "--auto-learn",
         action=argparse.BooleanOptionalAction,
@@ -1758,14 +1895,17 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
             model_name=str(_opt("public_model", "inkling-fok-memory")),
         )
     else:
-        backend = create_backend(
-            backend_kind,
-            base_url=upstream,
-            model=model,
-            alpha=manifest.alpha,
-            reader=reader,
-            scope=manifest.scope,
-        )
+        loom_kwargs: dict[str, Any] = {
+            "base_url": upstream,
+            "model": model,
+            "alpha": manifest.alpha,
+            "reader": reader,
+            "scope": manifest.scope,
+        }
+        loom_deploy = _opt("loom_deploy_json", None)
+        if backend_kind == "loom" and loom_deploy:
+            loom_kwargs["deploy_json"] = loom_deploy
+        backend = create_backend(backend_kind, **loom_kwargs)
 
     api_key = _opt("api_key", None) or os.environ.get("LOOPED_FOK_API_KEY") or None
     auto_learn_arg = getattr(args, "auto_learn", None)
@@ -1791,6 +1931,7 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
         auto_learn=auto_learn,
         auto_learn_min_tools=int(_opt("auto_learn_min_tools", 2)),
         auto_learn_min_chars=int(_opt("auto_learn_min_chars", 240)),
+        cartridge_dir=_opt("cartridge_dir", None),
     )
 
     host = str(_opt("host", "127.0.0.1"))

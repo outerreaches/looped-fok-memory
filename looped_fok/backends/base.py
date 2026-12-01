@@ -25,6 +25,7 @@ class BackendCapabilities:
     supports_sentinel_protocol: bool = True         # True on Loom / llama.cpp sentinel token signaling
     supports_multimodal: bool = True
     supports_prefix_cache: bool = True
+    supports_hot_swap: bool = False                 # True when backend can hot-swap Post-Coda slots at runtime
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -156,6 +157,21 @@ class FOKBackend(ABC):
     def run_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Run a non-streaming OpenAI chat completion (used by async Write-FOK extractor)."""
         raise NotImplementedError
+
+    def hot_swap_slot(
+        self,
+        slot: int,
+        *,
+        name: str,
+        wg: Any,
+        wu: Any,
+        wd: Any,
+        probe_w: Any | None = None,
+        probe_b: float | None = None,
+        scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Optional: hot-swap Post-Coda SwiGLU weights & Pass-0 probe into GPU `slot` (>= 1) at runtime."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement live GPU slot hot-swap.")
 
     def close(self) -> None:
         """Release any backend resources or connection pools."""

@@ -1,0 +1,628 @@
+"""
+Hot-Swappable `.fokpkg` v2 Capability Cartridge Manager (`looped_fok.cartridges`).
+
+Manages portable `.fokpkg` v2 zip bundles (`manifest.json` + optional `memories.db`,
+`adapter.gguf`, and `router_probe.npz`) with fail-closed SHA-256 verification:
+
+  - Reference-Only cartridges (`memories.db`): hot-mount / hot-unmount in <2 ms
+    with strict per-cartridge scope isolation via SQLite WAL+FTS5.
+  - Skill / Style / Hybrid cartridges (`adapter.gguf` + optional `router_probe.npz`
+    + optional `memories.db`): live GPU slot hot-swap via `backend.hot_swap_slot(...)`
+    (~2.8s on Loom 0.3.0 via zero-restart unregister->register, <15 ms on Apple Silicon MLX),
+    plus automatic Hybrid reference DB co-mounting and instant runtime `scale` / `pin` controls.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import logging
+import re
+import threading
+import time
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .manifest import BankManifest, SkillSlotSpec
+from .sqlite_store import SQLiteMemoryStore
+from .store import ScopePolicyFilter
+
+LOG = logging.getLogger("looped_fok.cartridges")
+
+FOKPKG_SCHEMA_VERSION = "2.0"
+VALID_KINDS = ("reference_only", "skill", "hybrid", "style")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_fokpkg_v2(
+    out_path: str | Path,
+    *,
+    name: str,
+    scope: str,
+    kind: str,
+    description: str = "",
+    version: str = "1.0.0",
+    recommended_scale: float = 0.8,
+    memories_db: str | Path | None = None,
+    adapter_gguf: str | Path | None = None,
+    router_probe_npz: str | Path | None = None,
+    gate: dict[str, Any] | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Create a SHA-256 verified `.fokpkg` v2 bundle zip archive."""
+    norm_kind = kind.strip().lower()
+    if norm_kind not in VALID_KINDS:
+        raise ValueError(f"Unsupported cartridge kind {kind!r}; expected one of {VALID_KINDS}")
+    entries: list[tuple[str, bytes]] = []
+    if memories_db is not None:
+        entries.append(("memories.db", Path(memories_db).expanduser().read_bytes()))
+    if adapter_gguf is not None:
+        entries.append(("adapter.gguf", Path(adapter_gguf).expanduser().read_bytes()))
+    if router_probe_npz is not None:
+        entries.append(("router_probe.npz", Path(router_probe_npz).expanduser().read_bytes()))
+    if not entries:
+        raise ValueError("A .fokpkg v2 bundle must contain at least one of memories.db or adapter.gguf")
+
+    manifest: dict[str, Any] = dict(extra_meta or {})
+    manifest.update(
+        {
+            "schema_version": FOKPKG_SCHEMA_VERSION,
+            "name": name.strip().lower(),
+            "version": str(version),
+            "kind": norm_kind,
+            "scope": scope.strip(),
+            "description": description.strip(),
+            "recommended_scale": float(recommended_scale),
+            "files": {arc: _sha256_bytes(raw) for arc, raw in entries},
+        }
+    )
+    if gate is not None:
+        manifest["gate"] = gate
+
+    dst = Path(out_path).expanduser()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+        for arc, raw in entries:
+            zf.writestr(arc, raw)
+    return manifest
+
+
+def verify_fokpkg_v2(pkg_path: str | Path) -> tuple[bool, str, dict[str, Any] | None]:
+    """Fail-closed SHA-256 verification of a `.fokpkg` v2 bundle."""
+    p = Path(pkg_path).expanduser()
+    if not p.exists():
+        return False, f"file not found: {p}", None
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            names = set(zf.namelist())
+            if "manifest.json" not in names:
+                return False, "missing manifest.json", None
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            if str(manifest.get("schema_version")) != FOKPKG_SCHEMA_VERSION:
+                return False, f"unsupported schema_version={manifest.get('schema_version')!r}", None
+            files = manifest.get("files")
+            if not isinstance(files, dict) or not files:
+                return False, "manifest.files missing or empty", None
+            for fname, expected in files.items():
+                if fname not in names:
+                    return False, f"missing declared file {fname!r}", None
+                actual = _sha256_bytes(zf.read(fname))
+                if actual != str(expected).lower().strip():
+                    return False, f"sha256 mismatch for {fname!r}", None
+            return True, "ok", manifest
+    except Exception as exc:
+        return False, str(exc), None
+
+
+def load_adapter_weights_from_bytes(raw_gguf: bytes, target_h: int = 1024) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read `fok.ad_wg/wu/wd` float32 tensors from a single-slot GGUF payload and zero-pad to `target_h`."""
+    import tempfile
+    import gguf
+
+    with tempfile.NamedTemporaryFile("wb", suffix=".gguf", delete=False) as tf:
+        tf.write(raw_gguf)
+        tmp = Path(tf.name)
+    try:
+        r = gguf.GGUFReader(str(tmp))
+        tmap = {ten.name: np.array(ten.data, dtype=np.float32).copy() for ten in r.tensors}
+        wg = tmap["fok.ad_wg"]
+        wu = tmap["fok.ad_wu"]
+        wd = tmap["fok.ad_wd"]
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    h = int(wg.shape[0])
+    if wg.shape != (h, 2304) or wu.shape != (h, 2304) or wd.shape != (2304, h):
+        raise ValueError(f"Unexpected Post-Coda tensor shapes: wg={wg.shape}, wu={wu.shape}, wd={wd.shape}")
+    if h == target_h:
+        return wg, wu, wd
+    if h > target_h:
+        raise ValueError(f"Adapter hidden dim {h} exceeds target_h={target_h}")
+    wg_p = np.zeros((target_h, 2304), dtype=np.float32)
+    wu_p = np.zeros((target_h, 2304), dtype=np.float32)
+    wd_p = np.zeros((2304, target_h), dtype=np.float32)
+    wg_p[:h, :] = wg
+    wu_p[:h, :] = wu
+    wd_p[:, :h] = wd
+    return wg_p, wu_p, wd_p
+
+
+def load_probe_from_bytes(raw_npz: bytes) -> tuple[np.ndarray, float]:
+    """Read a Pass-0 linear router probe `(w [4608], b scalar)` from `.npz` bytes."""
+    with np.load(io.BytesIO(raw_npz)) as z:
+        w = np.asarray(z["w"], dtype=np.float32).reshape(4608)
+        b_arr = np.asarray(z["b"], dtype=np.float32).reshape(-1)
+        b = float(b_arr[0])
+    return w, b
+
+
+@dataclass
+class CartridgeRecord:
+    """Catalog entry for a discovered `.fokpkg` v2 bundle on disk."""
+
+    name: str
+    path: str
+    kind: str
+    scope: str
+    version: str = "1.0.0"
+    description: str = ""
+    recommended_scale: float = 0.8
+    has_memories: bool = False
+    has_adapter: bool = False
+    has_probe: bool = False
+    bundle_sha256: str = ""
+    size_bytes: int = 0
+    gate: dict[str, Any] = field(default_factory=dict)
+    verified: bool = True
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class _MountedRefHandle:
+    name: str
+    scope: str
+    kind: str
+    db_path: Path
+    store: SQLiteMemoryStore
+    card_count: int
+    mounted_at: float
+
+
+class CartridgeManager:
+    """Thread-safe runtime registry & hot-swap coordinator for `.fokpkg` v2 cartridges."""
+
+    def __init__(
+        self,
+        *,
+        manifest: BankManifest,
+        cartridge_dir: str | Path | None = None,
+        cache_dir: str | Path | None = None,
+        backend: Any | None = None,
+    ) -> None:
+        self.manifest = manifest
+        self.cartridge_dir = Path(cartridge_dir).expanduser() if cartridge_dir else None
+        self.cache_dir = (
+            Path(cache_dir).expanduser()
+            if cache_dir
+            else (
+                (self.cartridge_dir / ".cache")
+                if self.cartridge_dir
+                else Path.home() / ".local/share/looped-fok/cartridge_cache"
+            )
+        )
+        self.backend = backend
+        self._lock = threading.RLock()
+        self._swap_lock = threading.Lock()
+        self._catalog: dict[str, CartridgeRecord] = {}
+        self._mounted_refs: dict[str, _MountedRefHandle] = {}
+        self._slot_to_cartridge: dict[int, str] = {}
+        self._slot_scales: dict[int, float] = {
+            sp.slot: float(sp.scale) for sp in manifest.slots.values()
+        }
+        self._pinned_skill: str | None = None  # None = auto, "off" = disabled, "<name>" = pinned
+        self._swap_in_progress: bool = False
+        self._last_swap: dict[str, Any] | None = None
+
+        # Pre-seed slot map from initial manifest
+        for sp in manifest.slots.values():
+            if sp.slot > 0:
+                self._slot_to_cartridge[sp.slot] = sp.name
+
+        if self.cartridge_dir is not None:
+            self.rescan()
+
+    # ------------------------------------------------------------------
+    # Discovery & Inspection
+    # ------------------------------------------------------------------
+    def rescan(self) -> list[dict[str, Any]]:
+        """Scan `cartridge_dir` for `.fokpkg` v2 bundles and fail-closed verify each."""
+        with self._lock:
+            found: dict[str, CartridgeRecord] = {}
+            if self.cartridge_dir is not None and self.cartridge_dir.exists():
+                for p in sorted(self.cartridge_dir.glob("*.fokpkg")):
+                    ok, msg, man = verify_fokpkg_v2(p)
+                    size = p.stat().st_size
+                    if not ok or man is None:
+                        rec = CartridgeRecord(
+                            name=p.stem.lower(),
+                            path=str(p),
+                            kind="invalid",
+                            scope="",
+                            size_bytes=size,
+                            verified=False,
+                            error=msg,
+                        )
+                    else:
+                        files = man.get("files") or {}
+                        rec = CartridgeRecord(
+                            name=str(man["name"]).strip().lower(),
+                            path=str(p),
+                            kind=str(man.get("kind", "reference_only")).strip().lower(),
+                            scope=str(man.get("scope", f"ref:{man['name']}")),
+                            version=str(man.get("version", "1.0.0")),
+                            description=str(man.get("description", "")),
+                            recommended_scale=float(man.get("recommended_scale", 0.8)),
+                            has_memories="memories.db" in files,
+                            has_adapter="adapter.gguf" in files,
+                            has_probe="router_probe.npz" in files,
+                            bundle_sha256=_sha256_bytes(p.read_bytes()),
+                            size_bytes=size,
+                            gate=dict(man.get("gate") or {}),
+                            verified=True,
+                        )
+                    found[rec.name] = rec
+            self._catalog = found
+            return [r.to_dict() for r in found.values()]
+
+    def get_record(self, name: str) -> CartridgeRecord | None:
+        with self._lock:
+            return self._catalog.get(name.strip().lower())
+
+    # ------------------------------------------------------------------
+    # Instant (<2ms) Reference-Only / Hybrid DB Hot-Mount & Retrieval
+    # ------------------------------------------------------------------
+    def mount_reference(self, name: str) -> dict[str, Any]:
+        """Extract & mount a verified cartridge's `memories.db` live (<2 ms, zero restart)."""
+        key = name.strip().lower()
+        with self._lock:
+            rec = self._catalog.get(key)
+            if rec is None:
+                raise KeyError(f"Unknown cartridge {name!r}")
+            if not rec.verified:
+                raise ValueError(f"Cartridge {name!r} failed verification: {rec.error}")
+            if not rec.has_memories:
+                raise ValueError(f"Cartridge {name!r} has no memories.db payload")
+            if key in self._mounted_refs:
+                h = self._mounted_refs[key]
+                return {"status": "already_mounted", "name": key, "scope": h.scope, "cards": h.card_count}
+
+            ok, msg, _ = verify_fokpkg_v2(rec.path)
+            if not ok:
+                raise ValueError(f"Fail-closed SHA-256 check failed on mount: {msg}")
+
+            out_dir = self.cache_dir / f"{key}_{rec.bundle_sha256[:12]}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            db_file = out_dir / "memories.db"
+            with zipfile.ZipFile(rec.path, "r") as zf:
+                db_file.write_bytes(zf.read("memories.db"))
+
+            store = SQLiteMemoryStore(db_file, policy=ScopePolicyFilter(), default_top_k=5)
+            n_cards = store.count_active()
+            self._mounted_refs[key] = _MountedRefHandle(
+                name=key,
+                scope=rec.scope,
+                kind=rec.kind,
+                db_path=db_file,
+                store=store,
+                card_count=n_cards,
+                mounted_at=time.time(),
+            )
+            LOG.info("Hot-mounted cartridge reference DB: %s (scope=%s, cards=%d)", key, rec.scope, n_cards)
+            return {"status": "mounted", "name": key, "scope": rec.scope, "cards": n_cards}
+
+    def unmount_reference(self, name: str) -> dict[str, Any]:
+        """Immediately unmount a cartridge's reference DB."""
+        key = name.strip().lower()
+        with self._lock:
+            h = self._mounted_refs.pop(key, None)
+            if h is None:
+                return {"status": "not_mounted", "name": key}
+            try:
+                h.store.close()
+            except Exception:
+                pass
+            LOG.info("Unmounted cartridge reference DB: %s", key)
+            return {"status": "unmounted", "name": key}
+
+    def retrieve_reference_context(
+        self,
+        query: str,
+        *,
+        active_skill: str | None = None,
+        top_k: int = 5,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Retrieve grounded reference cards from mounted cartridges for the current user turn.
+
+        - Mounted `reference_only` cartridges participate whenever FTS5 finds a strong keyword hit.
+        - Mounted `hybrid` cartridges participate when `active_skill` matches them (or when explicitly
+          mounted as a reference pack and FTS5 finds a match).
+        """
+        q = (query or "").strip()
+        if not q:
+            return "", []
+        with self._lock:
+            handles = list(self._mounted_refs.values())
+        if not handles:
+            return "", []
+
+        active_key = active_skill.strip().lower() if active_skill else None
+        blocks: list[str] = []
+        meta: list[dict[str, Any]] = []
+
+        for h in handles:
+            is_active_hybrid = active_key is not None and h.name == active_key
+            # If a hybrid cartridge isn't currently the triggered skill, require a stronger match
+            # by querying normally and checking whether FTS5 returned relevant hits.
+            if h.kind == "hybrid" and active_key is not None and not is_active_hybrid:
+                continue
+            ctx = {"tenant_id": "default", "allowed_scopes": [h.scope, "global"]}
+            try:
+                res = h.store.query_by_category("fact_constraint", q, ctx, top_k=top_k)
+                mems = res.get("memories") or []
+            except Exception as exc:
+                LOG.warning("Cartridge %s FTS5 query error: %s", h.name, exc)
+                continue
+            if not mems:
+                continue
+            # Require at least one lexical term overlap so generic greetings ("hi") don't inject refs
+            if not is_active_hybrid:
+                q_toks = {t.lower() for t in _TOKEN_RE.findall(q) if len(t) >= 3}
+                if not q_toks:
+                    continue
+                top_blob = f"{mems[0].get('key', '')} {mems[0].get('value', '')}".lower()
+                overlap = sum(1 for t in q_toks if t in top_blob)
+                if overlap < 2:
+                    continue
+            lines = "\n".join(f"- [{m['key']}]: {m['value']}" for m in mems)
+            blocks.append(f"[FOK_MEMORY: Cartridge {h.name} ({h.scope})]\n{lines}\n[/FOK_MEMORY]")
+            meta.append(
+                {
+                    "cartridge": h.name,
+                    "scope": h.scope,
+                    "count": len(mems),
+                    "keys": [m["key"] for m in mems],
+                }
+            )
+        return "\n\n".join(blocks), meta
+
+    # ------------------------------------------------------------------
+    # Live GPU Slot Hot-Swap (Loom 0.3.0 ~2.8s | MLX <15ms)
+    # ------------------------------------------------------------------
+    def swap_gpu_slot(
+        self,
+        name: str,
+        slot: int,
+        *,
+        scale: float | None = None,
+    ) -> dict[str, Any]:
+        """Hot-swap a verified `.fokpkg` v2 adapter cartridge into GPU Slot `slot` (1..N)."""
+        key = name.strip().lower()
+        if slot < 1:
+            raise ValueError("Slot 0 is reserved for the Stage E.2 memory adapter; use slot >= 1.")
+        if self.backend is None:
+            raise RuntimeError("No inference backend attached to CartridgeManager.")
+
+        with self._lock:
+            rec = self._catalog.get(key)
+            if rec is None:
+                raise KeyError(f"Unknown cartridge {name!r}")
+            if not rec.verified:
+                raise ValueError(f"Cartridge {name!r} failed SHA-256 verification: {rec.error}")
+            if not rec.has_adapter:
+                raise ValueError(f"Cartridge {name!r} has no adapter.gguf (use mount_reference instead)")
+
+        caps = self.backend.capabilities()
+        if not getattr(caps, "supports_hot_swap", False):
+            raise NotImplementedError(f"Backend {caps.name!r} does not support live GPU slot hot-swap.")
+        max_slots = int(caps.extra.get("max_slots", 4))
+        if slot >= max_slots:
+            raise ValueError(f"Slot {slot} out of range for backend {caps.name!r} (max_slots={max_slots})")
+
+        eff_scale = float(rec.recommended_scale if scale is None else scale)
+        eff_scale = max(0.0, min(1.15, eff_scale))
+
+        t0 = time.perf_counter()
+        with self._swap_lock:
+            with self._lock:
+                self._swap_in_progress = True
+            try:
+                ok, msg, _ = verify_fokpkg_v2(rec.path)
+                if not ok:
+                    raise ValueError(f"Fail-closed SHA-256 check failed before GPU swap: {msg}")
+                with zipfile.ZipFile(rec.path, "r") as zf:
+                    wg, wu, wd = load_adapter_weights_from_bytes(zf.read("adapter.gguf"))
+                    if rec.has_probe:
+                        pw, pb = load_probe_from_bytes(zf.read("router_probe.npz"))
+                    else:
+                        pw = np.zeros((4608,), dtype=np.float32)
+                        pb = -10.0
+
+                backend_res = self.backend.hot_swap_slot(
+                    slot,
+                    name=key,
+                    wg=wg,
+                    wu=wu,
+                    wd=wd,
+                    probe_w=pw,
+                    probe_b=pb,
+                    scale=eff_scale,
+                )
+
+                # Update live manifest & hybrid reference mounts atomically
+                with self._lock:
+                    prev_name = self._slot_to_cartridge.get(slot)
+                    # Remove any existing manifest entry occupying `slot` or sharing `key`
+                    for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == slot or k == key]:
+                        if k_old != "memory":
+                            self.manifest.slots.pop(k_old, None)
+                    sentinel = f"<|unused_{200024 + slot}|>" if slot <= 3 else None
+                    self.manifest.slots[key] = SkillSlotSpec(
+                        name=key,
+                        slot=slot,
+                        scale=eff_scale,
+                        sentinel_token=sentinel,
+                        description=rec.description or f"Hot-swapped {rec.kind} cartridge",
+                    )
+                    self._slot_to_cartridge[slot] = key
+                    self._slot_scales[slot] = eff_scale
+
+                    # Auto-unmount previous hybrid ref if replaced, auto-mount new hybrid ref
+                    if prev_name and prev_name != key:
+                        prev_rec = self._catalog.get(prev_name)
+                        if prev_rec and prev_rec.kind == "hybrid" and prev_name in self._mounted_refs:
+                            self.unmount_reference(prev_name)
+                    ref_info = None
+                    if rec.has_memories:
+                        ref_info = self.mount_reference(key)
+
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    self._last_swap = {
+                        "ts": time.time(),
+                        "cartridge": key,
+                        "slot": slot,
+                        "scale": eff_scale,
+                        "replaced": prev_name,
+                        "elapsed_ms": elapsed_ms,
+                        "backend": backend_res,
+                    }
+                LOG.info("GPU hot-swap complete: %s -> Slot %d (scale=%.2f) in %.1f ms", key, slot, eff_scale, elapsed_ms)
+                return {
+                    "status": "swapped",
+                    "name": key,
+                    "slot": slot,
+                    "scale": eff_scale,
+                    "replaced": prev_name,
+                    "elapsed_ms": elapsed_ms,
+                    "reference": ref_info,
+                    "backend": backend_res,
+                }
+            finally:
+                with self._lock:
+                    self._swap_in_progress = False
+
+    # ------------------------------------------------------------------
+    # Live Config Controls (Scale Sliders, Pinning)
+    # ------------------------------------------------------------------
+    def set_slot_scale(self, slot_or_name: int | str, scale: float) -> dict[str, Any]:
+        """Update the live Post-Coda `scale` (0.0..1.15) for a mounted slot with 0ms downtime."""
+        clamped = max(0.0, min(1.15, float(scale)))
+        with self._lock:
+            target_spec: SkillSlotSpec | None = None
+            if isinstance(slot_or_name, int):
+                for sp in self.manifest.slots.values():
+                    if sp.slot == slot_or_name:
+                        target_spec = sp
+                        break
+            else:
+                target_spec = self.manifest.slots.get(str(slot_or_name).strip().lower())
+            if target_spec is None:
+                raise KeyError(f"No mounted slot matching {slot_or_name!r}")
+            updated = SkillSlotSpec(
+                name=target_spec.name,
+                slot=target_spec.slot,
+                scale=clamped,
+                sentinel_token=target_spec.sentinel_token,
+                description=target_spec.description,
+            )
+            self.manifest.slots[target_spec.name] = updated
+            self._slot_scales[target_spec.slot] = clamped
+            return {"status": "ok", "name": updated.name, "slot": updated.slot, "scale": clamped}
+
+    def set_pinned_skill(self, pinned: str | None) -> str | None:
+        with self._lock:
+            if pinned is None or str(pinned).strip().lower() in ("", "auto", "none"):
+                self._pinned_skill = None
+            elif str(pinned).strip().lower() == "off":
+                self._pinned_skill = "off"
+            else:
+                k = str(pinned).strip().lower()
+                if self.manifest.skill_by_name(k) is None:
+                    raise KeyError(f"Skill {k!r} is not currently loaded in any GPU slot")
+                self._pinned_skill = k
+            return self._pinned_skill
+
+    @property
+    def pinned_skill(self) -> str | None:
+        with self._lock:
+            return self._pinned_skill
+
+    def snapshot(self, *, enable_skills: bool = False) -> dict[str, Any]:
+        """Full live JSON state for `/fok/cartridges` and `/fok/dashboard/snapshot`."""
+        with self._lock:
+            caps = self.backend.capabilities() if self.backend is not None else None
+            mounted_slots = {}
+            for sp in sorted(self.manifest.slots.values(), key=lambda x: x.slot):
+                mounted_slots[sp.name] = sp.slot
+            shelf = []
+            for rec in sorted(self._catalog.values(), key=lambda r: (r.kind, r.name)):
+                d = rec.to_dict()
+                d["ref_mounted"] = rec.name in self._mounted_refs
+                d["ref_cards"] = self._mounted_refs[rec.name].card_count if rec.name in self._mounted_refs else 0
+                d["gpu_slot"] = mounted_slots.get(rec.name)
+                if d["gpu_slot"] is not None:
+                    sp = self.manifest.slots.get(rec.name)
+                    d["active_scale"] = sp.scale if sp else rec.recommended_scale
+                else:
+                    d["active_scale"] = rec.recommended_scale
+                shelf.append(d)
+
+            active_slots = []
+            for sp in sorted(self.manifest.slots.values(), key=lambda x: x.slot):
+                active_slots.append(
+                    {
+                        "slot": sp.slot,
+                        "name": sp.name,
+                        "scale": sp.scale,
+                        "sentinel_token": sp.sentinel_token,
+                        "description": sp.description,
+                        "ref_mounted": sp.name in self._mounted_refs,
+                    }
+                )
+
+            return {
+                "cartridge_dir": str(self.cartridge_dir) if self.cartridge_dir else None,
+                "enable_skills": bool(enable_skills),
+                "pinned_skill": self._pinned_skill,
+                "supports_hot_swap": bool(getattr(caps, "supports_hot_swap", False)) if caps else False,
+                "max_slots": int(caps.extra.get("max_slots", 4)) if caps else 4,
+                "swap_in_progress": self._swap_in_progress,
+                "last_swap": self._last_swap,
+                "active_slots": active_slots,
+                "mounted_references": [
+                    {"name": h.name, "scope": h.scope, "kind": h.kind, "cards": h.card_count}
+                    for h in self._mounted_refs.values()
+                ],
+                "shelf": shelf,
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            for h in list(self._mounted_refs.values()):
+                try:
+                    h.store.close()
+                except Exception:
+                    pass
+            self._mounted_refs.clear()

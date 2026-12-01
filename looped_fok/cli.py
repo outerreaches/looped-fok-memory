@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .cartridges import VALID_KINDS, build_fokpkg_v2, verify_fokpkg_v2
 from .manifest import BankManifest, sha256_file
 from .parity import run_parity_suite
 from .proxy import build_proxy_parser, run_proxy_from_args
@@ -350,6 +351,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_bv = bsub.add_parser("verify", help="Verify all sidecar SHA-256 checksums declared in a manifest")
     p_bv.add_argument("path")
 
+    # cartridges
+    p_cart = sub.add_parser("cartridges", help="Build, verify, list, mount, or live hot-swap .fokpkg v2 cartridges")
+    p_cart.add_argument("--url", default="http://127.0.0.1:8190", help="Live proxy URL")
+    p_cart.add_argument("--api-key", default=None)
+    csub = p_cart.add_subparsers(dest="cart_cmd", required=True)
+    csub.add_parser("list", help="List live GPU slots and .fokpkg shelf from running proxy")
+    csub.add_parser("rescan", help="Rescan proxy cartridge shelf directory")
+
+    p_cp = csub.add_parser("pack", help="Pack a verified .fokpkg v2 bundle")
+    p_cp.add_argument("--out", required=True, help="Output .fokpkg path")
+    p_cp.add_argument("--name", required=True)
+    p_cp.add_argument("--scope", required=True)
+    p_cp.add_argument("--kind", choices=VALID_KINDS, required=True)
+    p_cp.add_argument("--description", default="")
+    p_cp.add_argument("--version", default="1.0.0")
+    p_cp.add_argument("--scale", type=float, default=0.8)
+    p_cp.add_argument("--memories-db", default=None)
+    p_cp.add_argument("--adapter-gguf", default=None)
+    p_cp.add_argument("--router-probe", default=None)
+
+    p_cv = csub.add_parser("verify", help="Verify SHA-256 checksums of a .fokpkg v2 bundle")
+    p_cv.add_argument("path")
+
+    p_cm = csub.add_parser("mount", help="Hot-mount a reference cartridge or live hot-swap an adapter into GPU slot 1..3")
+    p_cm.add_argument("name")
+    p_cm.add_argument("--slot", type=int, default=None, help="Target GPU slot (1..3 on Loom, 1..31 on MLX)")
+    p_cm.add_argument("--scale", type=float, default=None, help="Override Post-Coda scale (0.0..1.15)")
+
+    p_cu = csub.add_parser("unmount", help="Unmount a reference cartridge")
+    p_cu.add_argument("name")
+
+    p_cc = csub.add_parser("config", help="Update live skills armed state, pinned skill, or slot scale")
+    p_cc.add_argument("--enable-skills", choices=["true", "false"], default=None)
+    p_cc.add_argument("--pin", default=None, help="auto | off | <slot_name>")
+    p_cc.add_argument("--slot", type=int, default=None)
+    p_cc.add_argument("--scale", type=float, default=None)
+
     # doctor
     p_doc = sub.add_parser("doctor", help="Check proxy, upstream backend health, stats, and optional manifest checksums")
     p_doc.add_argument("--url", default="http://127.0.0.1:8190")
@@ -370,6 +408,56 @@ def build_parser() -> argparse.ArgumentParser:
     return root
 
 
+def _cmd_cartridges(args: argparse.Namespace) -> int:
+    act = args.cart_cmd
+    api_key = args.api_key or os.environ.get("LOOPED_FOK_API_KEY")
+    if act == "pack":
+        man = build_fokpkg_v2(
+            args.out,
+            name=args.name,
+            scope=args.scope,
+            kind=args.kind,
+            description=args.description,
+            version=args.version,
+            recommended_scale=args.scale,
+            memories_db=args.memories_db,
+            adapter_gguf=args.adapter_gguf,
+            router_probe_npz=args.router_probe,
+        )
+        print(json.dumps({"packed": str(args.out), "manifest": man}, indent=2))
+        return 0
+    if act == "verify":
+        ok, msg, man = verify_fokpkg_v2(args.path)
+        print(json.dumps({"ok": ok, "message": msg, "manifest": man}, indent=2))
+        return 0 if ok else 1
+    if act == "list":
+        code, obj = _api_request(args.url, "/fok/cartridges", api_key=api_key)
+    elif act == "rescan":
+        code, obj = _api_request(args.url, "/fok/cartridges/rescan", method="POST", api_key=api_key)
+    elif act == "mount":
+        body: dict[str, Any] = {"name": args.name}
+        if args.slot is not None:
+            body["slot"] = args.slot
+        if args.scale is not None:
+            body["scale"] = args.scale
+        code, obj = _api_request(args.url, "/fok/cartridges/mount", method="POST", payload=body, api_key=api_key)
+    elif act == "unmount":
+        code, obj = _api_request(args.url, "/fok/cartridges/unmount", method="POST", payload={"name": args.name}, api_key=api_key)
+    elif act == "config":
+        body = {}
+        if args.enable_skills is not None:
+            body["enable_skills"] = args.enable_skills == "true"
+        if args.pin is not None:
+            body["pinned_skill"] = args.pin
+        if args.slot is not None and args.scale is not None:
+            body["slot_scales"] = {str(args.slot): args.scale}
+        code, obj = _api_request(args.url, "/fok/cartridges/config", method="PATCH", payload=body, api_key=api_key)
+    else:
+        return 2
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+    return 0 if code < 400 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -380,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_mem(args)
     if args.cmd == "bank":
         return _cmd_bank(args)
+    if args.cmd == "cartridges":
+        return _cmd_cartridges(args)
     if args.cmd == "doctor":
         return _cmd_doctor(args)
     if args.cmd == "parity":
