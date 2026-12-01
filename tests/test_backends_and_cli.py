@@ -410,6 +410,86 @@ class TestHardenedProxyAndCLI(unittest.TestCase):
                 srv.server_close()
                 mock.close()
 
+    def test_optional_dashboard_disabled_by_default_and_snapshot_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock = MockLoomUpstream()
+            orig_handler_cls = mock.server.RequestHandlerClass
+            def _do_get(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "15")
+                self.end_headers()
+                self.wfile.write(b'{"ready": true}')
+            orig_handler_cls.do_GET = _do_get
+
+            # 1. Default production mode (enable_dashboard=False) -> /dashboard returns 404
+            state_off = FOKProxyState(mock.url, "inkling-stage-e", "inkling-fok-memory", Path(td) / "off.db")
+            srv_off = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_off))
+            url_off = f"http://127.0.0.1:{srv_off.server_address[1]}"
+            th_off = threading.Thread(target=srv_off.serve_forever, daemon=True)
+            th_off.start()
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as e404:
+                    urllib.request.urlopen(f"{url_off}/dashboard", timeout=5)
+                self.assertEqual(e404.exception.code, 404)
+            finally:
+                srv_off.shutdown()
+                state_off.close()
+                srv_off.server_close()
+
+            # 2. Opt-in dashboard enabled + query redaction + Bearer auth
+            state_on = FOKProxyState(
+                mock.url, "inkling-stage-e", "inkling-fok-memory", Path(td) / "on.db",
+                enable_skills=True, enable_dashboard=True, dashboard_redact_queries=True, api_key="dash-key",
+            )
+            state_on.store.add(MemoryItem("m_01", "project_state", "stack", "Rust 1.84", ["rust"], {"tenant_id": "default", "scope": "repo:x"}))
+            srv_on = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_on))
+            url_on = f"http://127.0.0.1:{srv_on.server_address[1]}"
+            th_on = threading.Thread(target=srv_on.serve_forever, daemon=True)
+            th_on.start()
+            try:
+                # HTML shell loads without auth (so browser can prompt for key)
+                with urllib.request.urlopen(f"{url_on}/dashboard", timeout=5) as r_html:
+                    html = r_html.read().decode("utf-8")
+                    self.assertEqual(r_html.status, 200)
+                    self.assertIn("LOOPED FOK", html)
+                    self.assertIn("flowCanvas", html)
+                    self.assertIn("REQUIRE_AUTH = true", html)
+
+                # Snapshot requires Bearer auth
+                with self.assertRaises(urllib.error.HTTPError) as e401:
+                    urllib.request.urlopen(f"{url_on}/fok/dashboard/snapshot", timeout=5)
+                self.assertEqual(e401.exception.code, 401)
+
+                # Trigger one (1,0) read turn to verify recent_turns + surfaced_ids + redaction
+                mock.enqueue({"deltas": [{"reasoning_content": "<|unused_200012|>"}]})
+                mock.enqueue({"deltas": [{"content": "Rust 1.84."}]})
+                req_c = urllib.request.Request(
+                    f"{url_on}/v1/chat/completions",
+                    data=json.dumps({"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Secret user query"}], "stream": False}).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer dash-key", "X-FOK-Scope": "repo:x"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_c, timeout=5) as rc:
+                    self.assertEqual(rc.status, 200)
+
+                req_snap = urllib.request.Request(f"{url_on}/fok/dashboard/snapshot", headers={"Authorization": "Bearer dash-key"})
+                with urllib.request.urlopen(req_snap, timeout=5) as rs:
+                    snap = json.loads(rs.read().decode("utf-8"))
+                self.assertEqual(snap["status"], "ok")
+                self.assertEqual(snap["memory_summary"]["total_active"], 1)
+                self.assertEqual(len(snap["manifest"]["slots"]), 4)
+                turns = snap["telemetry"]["recent_turns"]
+                self.assertEqual(len(turns), 1)
+                self.assertEqual(turns[0]["quadrant"], "(1,0)")
+                self.assertEqual(turns[0]["surfaced_ids"], ["m_01"])
+                self.assertEqual(turns[0]["query_preview"], "[redacted]")
+            finally:
+                srv_on.shutdown()
+                state_on.close()
+                srv_on.server_close()
+                mock.close()
+
 
 if __name__ == "__main__":
     unittest.main()

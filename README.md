@@ -101,10 +101,11 @@ looped-fok serve \
   --store ~/.local/share/looped-fok/memories.db \
   --top-k 8 --write-top-k 12 \
   --default-temperature 1.0 --default-top-p 1.0 \
-  --enable-skills  # optional: enables Stage H on-GPU Pass-0 skill routing (Slots 1-3)
+  --enable-skills \  # optional: Stage H on-GPU Pass-0 skill routing (Slots 1-3)
+  --dashboard        # optional: NERV-styled live observatory UI at http://127.0.0.1:8190/dashboard
 ```
 
-*(Or pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 activation checks.)*
+*(Or pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 activation checks, and `--dashboard-redact` to hide query previews in the UI.)*
 
 ### CLI Diagnostics, Memory Management & Cross-Backend Parity
 

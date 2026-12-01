@@ -226,34 +226,100 @@ def parse_ops_resilient(raw: str) -> list[dict[str, Any]]:
 
 
 class ProxyTelemetry:
-    """Thread-safe lightweight in-memory counters and recent write-event ring buffer."""
+    """Thread-safe lightweight in-memory counters and recent turn/write ring buffers."""
 
-    def __init__(self, max_events: int = 20) -> None:
+    def __init__(self, max_events: int = 24) -> None:
         self._lock = threading.Lock()
         self.started_at = time.time()
+        self._seq = 0
         self.total_requests = 0
         self.passthrough_requests = 0
         self.quadrants: dict[str, int] = {"(0,0)": 0, "(1,0)": 0, "(0,1)": 0, "(1,1)": 0}
         self.skill_dispatches: dict[str, int] = {}
+        self.memory_slot_dispatches = 0
         self.probe_count = 0
         self.probe_latency_ms_sum = 0.0
         self.upstream_errors = 0
         self.client_disconnects = 0
         self.recent_writes: deque[dict[str, Any]] = deque(maxlen=max_events)
+        self.recent_turns: deque[dict[str, Any]] = deque(maxlen=max_events)
 
-    def record_passthrough(self) -> None:
+    def record_passthrough(self, reason: str = "tool", scope: str = "default") -> int:
         with self._lock:
+            self._seq += 1
             self.total_requests += 1
             self.passthrough_requests += 1
+            self.recent_turns.append({
+                "seq": self._seq,
+                "ts": round(time.time(), 2),
+                "kind": "passthrough",
+                "reason": reason,
+                "quadrant": None,
+                "did_read": False,
+                "did_write": False,
+                "category": None,
+                "skill": None,
+                "skill_slot": None,
+                "skill_source": None,
+                "in_pass": False,
+                "surfaced_ids": [],
+                "probe_ms": 0.0,
+                "scope": scope,
+                "query_preview": "",
+            })
+            return self._seq
 
-    def record_probe(self, quadrant: str, latency_ms: float, skill_name: str | None = None) -> None:
+    def record_probe(
+        self,
+        quadrant: str,
+        latency_ms: float,
+        skill_name: str | None = None,
+        *,
+        did_read: bool = False,
+        did_write: bool = False,
+        category: str | None = None,
+        skill_slot: int | None = None,
+        skill_source: str | None = None,
+        in_pass: bool = False,
+        scope: str = "default",
+        query_preview: str = "",
+    ) -> int:
         with self._lock:
+            self._seq += 1
             self.total_requests += 1
             self.probe_count += 1
             self.probe_latency_ms_sum += latency_ms
             self.quadrants[quadrant] = self.quadrants.get(quadrant, 0) + 1
+            if did_read or did_write:
+                self.memory_slot_dispatches += 1
             if skill_name:
                 self.skill_dispatches[skill_name] = self.skill_dispatches.get(skill_name, 0) + 1
+            self.recent_turns.append({
+                "seq": self._seq,
+                "ts": round(time.time(), 2),
+                "kind": "probe",
+                "reason": None,
+                "quadrant": quadrant,
+                "did_read": did_read,
+                "did_write": did_write,
+                "category": category,
+                "skill": skill_name,
+                "skill_slot": skill_slot if skill_name else (0 if (did_read or did_write) else None),
+                "skill_source": skill_source if skill_name else None,
+                "in_pass": in_pass,
+                "surfaced_ids": [],
+                "probe_ms": round(latency_ms, 1),
+                "scope": scope,
+                "query_preview": query_preview,
+            })
+            return self._seq
+
+    def attach_surfaced(self, seq: int, surfaced_ids: list[str]) -> None:
+        with self._lock:
+            for ev in reversed(self.recent_turns):
+                if ev["seq"] == seq:
+                    ev["surfaced_ids"] = list(surfaced_ids)
+                    break
 
     def record_write_event(self, event: dict[str, Any]) -> None:
         with self._lock:
@@ -271,14 +337,17 @@ class ProxyTelemetry:
             avg_ms = (self.probe_latency_ms_sum / self.probe_count) if self.probe_count else 0.0
             return {
                 "uptime_s": round(time.time() - self.started_at, 1),
+                "seq": self._seq,
                 "total_requests": self.total_requests,
                 "passthrough_requests": self.passthrough_requests,
                 "quadrants": dict(self.quadrants),
+                "memory_slot_dispatches": self.memory_slot_dispatches,
                 "skill_dispatches": dict(self.skill_dispatches),
                 "avg_probe_latency_ms": round(avg_ms, 2),
                 "upstream_errors": self.upstream_errors,
                 "client_disconnects": self.client_disconnects,
                 "recent_writes": list(self.recent_writes),
+                "recent_turns": list(self.recent_turns),
             }
 
 
@@ -301,6 +370,8 @@ class FOKProxyState:
         manifest: BankManifest | None = None,
         api_key: str | None = None,
         cors_origin: str | None = None,
+        enable_dashboard: bool = False,
+        dashboard_redact_queries: bool = False,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.upstream_model = upstream_model
@@ -314,6 +385,9 @@ class FOKProxyState:
         self.manifest = manifest or BankManifest.default()
         self.api_key = api_key
         self.cors_origin = cors_origin
+        self.enable_dashboard = enable_dashboard
+        self.dashboard_redact_queries = dashboard_redact_queries
+        self._health_cache: tuple[float, dict[str, Any]] | None = None
         self.telemetry = ProxyTelemetry()
 
         if backend is not None:
@@ -523,11 +597,23 @@ def make_handler(state: FOKProxyState):
         def _check_auth(self, path: str) -> bool:
             if not state.api_key or path in ("/health", "/v1/health", "/readyz"):
                 return True
+            if state.enable_dashboard and path in ("/", "/dashboard", "/dashboard/"):
+                return True
             auth = (self.headers.get("Authorization") or "").strip()
             if auth == f"Bearer {state.api_key}":
                 return True
             self._send_json(401, {"error": "unauthorized"})
             return False
+
+        def _send_html(self, code: int, html: str) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(code)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
 
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -599,6 +685,16 @@ def make_handler(state: FOKProxyState):
             parsed = urlparse(self.path)
             if not self._check_auth(parsed.path):
                 return
+            if state.enable_dashboard and parsed.path == "/":
+                self.send_response(302)
+                self.send_header("Location", "/dashboard")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if state.enable_dashboard and parsed.path in ("/dashboard", "/dashboard/"):
+                from .dashboard import render_dashboard_html
+                self._send_html(200, render_dashboard_html(require_auth=bool(state.api_key)))
+                return
             if parsed.path in ("/health", "/v1/health", "/readyz"):
                 qs = parse_qs(parsed.query)
                 n_act = state.store.count_active() if hasattr(state.store, "count_active") else len(state.store.all_active_unfiltered())
@@ -637,6 +733,60 @@ def make_handler(state: FOKProxyState):
                     },
                     "manifest": state.manifest.to_dict(),
                     "telemetry": state.telemetry.snapshot(),
+                })
+                return
+
+            if parsed.path == "/fok/dashboard/snapshot":
+                now = time.time()
+                if state._health_cache is None or (now - state._health_cache[0]) > 2.5:
+                    state._health_cache = (now, state.backend.health(timeout=3.0))
+                up = state._health_cache[1]
+                caps = state.backend.capabilities()
+                all_active = state.store.all_active_unfiltered()
+                cat_counts: dict[str, int] = {c: 0 for c in CATEGORY_LIST}
+                scopes_set: set[str] = set()
+                mem_list = []
+                for it in all_active:
+                    sc = str(it.metadata.get("scope", "default"))
+                    scopes_set.add(sc)
+                    cat_counts[it.category] = cat_counts.get(it.category, 0) + 1
+                    mem_list.append({
+                        "id": it.item_id,
+                        "version": it.version,
+                        "category": it.category,
+                        "key": it.key,
+                        "value": it.value,
+                        "tags": list(it.tags),
+                        "scope": sc,
+                        "tenant_id": str(it.metadata.get("tenant_id", "default")),
+                        "supersedes": it.supersedes,
+                    })
+                self._send_json(200, {
+                    "ts": round(now, 2),
+                    "status": "ok" if up.get("ok") else "degraded",
+                    "public_model": state.public_model,
+                    "upstream_model": state.upstream_model,
+                    "store_backend": type(state.store).__name__,
+                    "store_path": "" if state.api_key else str(state.store_path),
+                    "enable_skills": state.enable_skills,
+                    "pending_writes": state._pending_writes,
+                    "upstream": up,
+                    "engine": {
+                        "name": caps.name,
+                        "supports_native_skill_activation": caps.supports_native_skill_activation,
+                        "supports_sentinel_protocol": caps.supports_sentinel_protocol,
+                        "supports_multimodal": caps.supports_multimodal,
+                        "supports_prefix_cache": caps.supports_prefix_cache,
+                        "extra": caps.extra,
+                    },
+                    "manifest": state.manifest.to_dict(),
+                    "telemetry": state.telemetry.snapshot(),
+                    "memory_summary": {
+                        "total_active": len(mem_list),
+                        "scopes": sorted(scopes_set),
+                        "category_counts": cat_counts,
+                    },
+                    "memories": mem_list,
                 })
                 return
 
@@ -956,7 +1106,8 @@ def make_handler(state: FOKProxyState):
             user_text = extract_user_text(norm_msgs[-1]) if is_user_turn else ""
 
             if not is_user_turn:
-                state.telemetry.record_passthrough()
+                reason = "aux" if is_aux else str(norm_msgs[-1].get("role") if norm_msgs else "empty")
+                state.telemetry.record_passthrough(reason=reason, scope=str(write_meta.get("scope", "default")))
                 LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
                 try:
                     with state.backend.open_passthrough(base_payload) as resp:
@@ -1017,7 +1168,20 @@ def make_handler(state: FOKProxyState):
                 elif gpu_skill is not None:
                     chosen_skill = gpu_skill
 
-            state.telemetry.record_probe(sig.quadrant, sig_ms, chosen_skill.name if chosen_skill else None)
+            q_prev = "[redacted]" if state.dashboard_redact_queries else user_text.replace("\n", " ").strip()[:80]
+            turn_seq = state.telemetry.record_probe(
+                sig.quadrant,
+                sig_ms,
+                chosen_skill.name if chosen_skill else None,
+                did_read=did_read,
+                did_write=did_write,
+                category=routed_cat,
+                skill_slot=chosen_skill.slot if chosen_skill else None,
+                skill_source=skill_source if chosen_skill else None,
+                in_pass=bool(chosen_skill and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
+                scope=str(write_meta.get("scope", "default")),
+                query_preview=q_prev,
+            )
             LOG.info(
                 "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s (%.1f ms, has_mem=%s, q=%r)",
                 sig.raw_token, int(did_read), int(did_write), routed_cat,
@@ -1070,7 +1234,9 @@ def make_handler(state: FOKProxyState):
 
             if did_read:
                 qres = state.store.query_by_category(routed_cat or "project_state", user_text, ctx)
-                LOG.info("Read-FOK surfaced %d/%d memories: %s", qres["n_surfaced"], qres["n_total_active"], [m["id"] for m in qres["memories"]])
+                surf_ids = [m["id"] for m in qres["memories"]]
+                state.telemetry.attach_surfaced(turn_seq, surf_ids)
+                LOG.info("Read-FOK surfaced %d/%d memories: %s", qres["n_surfaced"], qres["n_total_active"], surf_ids)
                 write_note = " Durable updates/deletions from this turn are being saved automatically." if did_write else ""
                 fok_prefill = (
                     f"<|message_model|><|content_thinking|>\n"
@@ -1237,6 +1403,8 @@ def build_proxy_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Ar
     ap.add_argument("--reader", choices=["mlp", "lin"], default="mlp")
     ap.add_argument("--api-key", default=None, help="Optional Bearer API key (or set LOOPED_FOK_API_KEY)")
     ap.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header")
+    ap.add_argument("--dashboard", action="store_true", help="Enable optional NERV-styled live observatory UI at /dashboard")
+    ap.add_argument("--dashboard-redact", action="store_true", help="Redact user query previews in dashboard turn telemetry")
     ap.add_argument("--log-level", default="INFO")
     return ap
 
@@ -1316,6 +1484,8 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
         manifest=manifest,
         api_key=api_key,
         cors_origin=_opt("cors_origin", None),
+        enable_dashboard=bool(getattr(args, "dashboard", False) or cfg.get("dashboard", False)),
+        dashboard_redact_queries=bool(getattr(args, "dashboard_redact", False) or cfg.get("dashboard_redact", False)),
     )
 
     host = str(_opt("host", "127.0.0.1"))
@@ -1331,9 +1501,10 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
         signal.signal(signal.SIGTERM, _graceful_stop)
 
     LOG.info(
-        "Looped FOK proxy listening on http://%s:%d -> %s [%s] (model=%s, store=%s, active=%d, skills=%s)",
+        "Looped FOK proxy listening on http://%s:%d -> %s [%s] (model=%s, store=%s, active=%d, skills=%s, dashboard=%s)",
         host, port, upstream, backend.capabilities().name, model, state.store_path,
         len(state.store.all_active_unfiltered()), state.manifest.skill_names() if state.enable_skills else "off",
+        f"http://{host}:{port}/dashboard" if state.enable_dashboard else "off",
     )
     try:
         srv.serve_forever()
