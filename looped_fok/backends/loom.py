@@ -705,6 +705,107 @@ class LoomBackend(FOKBackend):
             parsed = {"raw": raw}
         return status, parsed
 
+    def _resolve_bank_path(self) -> tuple[dict[str, Any], Path, Path]:
+        if self.deploy_json is None or not self.deploy_json.exists():
+            raise RuntimeError("LoomBackend hot-swap requires `deploy_json` pointing to the active Loom deployment JSON.")
+        dep = json.loads(self.deploy_json.read_text(encoding="utf-8"))
+        model_json_path = Path(dep["model"]["path"])
+        if not model_json_path.is_absolute():
+            model_json_path = (self.deploy_json.parent / model_json_path).resolve()
+        pkg_dir = model_json_path.parent
+        bank_path = pkg_dir / "fok_coda_adapter.gguf"
+        return dep, pkg_dir, bank_path
+
+    def read_bank_slot_weights(self) -> dict[str, Any] | None:
+        """Read actual `fok.ad_wg` (4, H, 2304) and `fok.skill_probe_w` from disk for startup manifest sync."""
+        if self.deploy_json is None or not self.deploy_json.exists():
+            return None
+        try:
+            import gguf
+            import numpy as np
+
+            _, _, bank_path = self._resolve_bank_path()
+            if not bank_path.exists():
+                return None
+            reader = gguf.GGUFReader(str(bank_path))
+            tmap = {ten.name: np.array(ten.data, dtype=np.float32).copy() for ten in reader.tensors}
+            wg = tmap.get("fok.ad_wg")
+            if wg is None or wg.ndim != 3:
+                return None
+            return {
+                "bank_path": str(bank_path),
+                "ad_wg": wg,
+                "skill_probe_w": tmap.get("fok.skill_probe_w"),
+                "skill_probe_b": tmap.get("fok.skill_probe_b"),
+            }
+        except Exception as exc:
+            LOG.warning("Failed to read Loom bank for audit: %s", exc)
+            return None
+
+    def _wait_model_absent(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
+            if not any(d.get("id") == self.model for d in (st.get("data") or [])):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def _unregister_cleanly(self, drain_timeout_s: float = 15.0, abort_timeout_s: float = 10.0) -> str:
+        """Drain-unregister the active model, escalating to `mode=abort` if stuck removing."""
+        u_code, u_res = self._loom_json_request(
+            "POST",
+            "/v1/models/unregister",
+            {"model": self.model, "mode": "drain"},
+            timeout=30.0,
+        )
+        if u_code == 404:
+            return "absent"
+        if u_code not in (200, 202):
+            raise RuntimeError(f"Loom unregister(drain) failed ({u_code}): {u_res}")
+        if self._wait_model_absent(drain_timeout_s):
+            return "drained"
+
+        LOG.warning("Loom model %s did not clear after %.1fs drain; escalating to mode=abort", self.model, drain_timeout_s)
+        a_code, a_res = self._loom_json_request(
+            "POST",
+            "/v1/models/unregister",
+            {"model": self.model, "mode": "abort"},
+            timeout=30.0,
+        )
+        if a_code not in (200, 202, 404):
+            raise RuntimeError(f"Loom unregister(abort) failed ({a_code}): {a_res}")
+        if self._wait_model_absent(abort_timeout_s):
+            return "aborted"
+        _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
+        entry = next((d for d in (st.get("data") or []) if d.get("id") == self.model), None)
+        raise RuntimeError(f"Loom route wedged (still present after drain+abort): {entry}")
+
+    def _register_and_wait(self, dep_reg: dict[str, Any], ready_timeout_s: float = 36.0) -> None:
+        """Register `dep_reg` with automatic 409 recovery (`unregister(abort)` -> retry) and wait for `ready`."""
+        for attempt in range(1, 4):
+            r_code, r_res = self._loom_json_request("POST", "/v1/models/register", dep_reg, timeout=30.0)
+            if r_code in (200, 202):
+                break
+            if r_code == 409 and attempt < 3:
+                LOG.warning("Loom register returned 409 on attempt %d; forcing abort-unregister before retry", attempt)
+                self._unregister_cleanly(drain_timeout_s=2.0, abort_timeout_s=8.0)
+                continue
+            raise RuntimeError(f"Loom register failed ({r_code}): {r_res}")
+
+        deadline = time.monotonic() + ready_timeout_s
+        last_entry: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
+            last_entry = next((d for d in (st.get("data") or []) if d.get("id") == self.model), None)
+            reg = (last_entry or {}).get("loom", {}).get("registration")
+            if reg == "ready":
+                return
+            if reg in ("failed", "removing"):
+                raise RuntimeError(f"Loom hot-swap registration failed: {last_entry}")
+            time.sleep(0.15)
+        raise TimeoutError(f"Timed out waiting for Loom model {self.model!r} to become ready: {last_entry}")
+
     def hot_swap_slot(
         self,
         slot: int,
@@ -717,23 +818,22 @@ class LoomBackend(FOKBackend):
         probe_b: float | None = None,
         scale: float = 1.0,
     ) -> dict[str, Any]:
-        """Live GPU hot-swap of Slot `slot` (1..3) on Loom 0.3.0 via zero-restart unregister -> register (~2.8s)."""
+        """Transactional live GPU hot-swap of Slot `slot` (1..3) on Loom 0.3.0 (~2.8s).
+
+        Safety guarantees:
+          1. Prepares patched GGUF into a temp file BEFORE touching the live bank.
+          2. Drains & unregisters Loom (with `mode=abort` escalation) BEFORE mutating the live bank.
+          3. Keeps `.pre_swap.bak` and rolls back both disk and Loom registration if register fails.
+        """
         import gguf
         import numpy as np
 
-        if self.deploy_json is None or not self.deploy_json.exists():
-            raise RuntimeError("LoomBackend hot-swap requires `deploy_json` pointing to the active Loom deployment JSON.")
         if slot not in (1, 2, 3):
             raise ValueError(f"Loom 4-slot bank supports hot-swapping slots 1..3 (Slot 0 is Memory); got {slot}")
 
         t0 = time.perf_counter()
         with self._swap_lock:
-            dep = json.loads(self.deploy_json.read_text(encoding="utf-8"))
-            model_json_path = Path(dep["model"]["path"])
-            if not model_json_path.is_absolute():
-                model_json_path = (self.deploy_json.parent / model_json_path).resolve()
-            pkg_dir = model_json_path.parent
-            bank_path = pkg_dir / "fok_coda_adapter.gguf"
+            dep, pkg_dir, bank_path = self._resolve_bank_path()
             if not bank_path.exists():
                 raise FileNotFoundError(f"Missing 4-slot adapter bank at {bank_path}")
 
@@ -753,7 +853,7 @@ class LoomBackend(FOKBackend):
             sp_w = tmap.get("fok.skill_probe_w", np.zeros((3, 4608), dtype=np.float32))
             sp_b = tmap.get("fok.skill_probe_b", np.full((3,), -10.0, dtype=np.float32))
 
-            # Patch target slot weights & Pass-0 probe
+            # Patch target slot weights & Pass-0 probe into temp bank (live disk bank untouched!)
             bank_wg[slot] = np.asarray(wg, dtype=np.float32)
             bank_wu[slot] = np.asarray(wu, dtype=np.float32)
             bank_wd[slot] = np.asarray(wd, dtype=np.float32)
@@ -764,8 +864,8 @@ class LoomBackend(FOKBackend):
                 sp_w[slot - 1] = 0.0
                 sp_b[slot - 1] = -10.0
 
-            # Write new 4-slot bank atomically (replacing symlink if present with local file)
             tmp_bank = pkg_dir / f".fok_coda_adapter.swap.{os.getpid()}.tmp"
+            pre_swap_bak = pkg_dir / f".fok_coda_adapter.pre_swap.{os.getpid()}.bak"
             writer = gguf.GGUFWriter(str(tmp_bank), "inkling2_fok_coda_adapter")
             writer.add_string("fok_adapter.kind", "swiglu_post_coda_4slot_hotswap_h1024")
             writer.add_uint32("fok_adapter.d_model", 2304)
@@ -781,46 +881,40 @@ class LoomBackend(FOKBackend):
             writer.write_kv_data_to_file()
             writer.write_tensors_to_file()
             writer.close()
-            os.replace(tmp_bank, bank_path)
             pack_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-
-            # Live zero-restart reload in loom-serve: drain+unregister -> re-register (reuses compiled kernels!)
-            t_reload = time.perf_counter()
-            u_code, u_res = self._loom_json_request(
-                "POST",
-                "/v1/models/unregister",
-                {"model": self.model, "mode": "drain"},
-                timeout=30.0,
-            )
-            if u_code not in (200, 202, 404):
-                raise RuntimeError(f"Loom unregister failed ({u_code}): {u_res}")
-
-            for _ in range(100):
-                _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
-                if not any(d.get("id") == self.model for d in (st.get("data") or [])):
-                    break
-                time.sleep(0.05)
 
             dep_reg = dict(dep)
             dep_reg["name"] = self.model
-            r_code, r_res = self._loom_json_request("POST", "/v1/models/register", dep_reg, timeout=30.0)
-            if r_code not in (200, 202):
-                raise RuntimeError(f"Loom register failed ({r_code}): {r_res}")
+            t_reload = time.perf_counter()
 
-            ready = False
-            last_entry: dict[str, Any] | None = None
-            for _ in range(240):
-                _, st = self._loom_json_request("GET", "/v1/status", timeout=5.0)
-                last_entry = next((d for d in (st.get("data") or []) if d.get("id") == self.model), None)
-                reg = (last_entry or {}).get("loom", {}).get("registration")
-                if reg == "ready":
-                    ready = True
-                    break
-                if reg in ("failed", "removing"):
-                    raise RuntimeError(f"Loom hot-swap registration failed: {last_entry}")
-                time.sleep(0.15)
-            if not ready:
-                raise TimeoutError(f"Timed out waiting for Loom model {self.model!r} to become ready: {last_entry}")
+            # Step 1: Unregister cleanly BEFORE replacing live bank file on disk
+            try:
+                unreg_mode = self._unregister_cleanly()
+            except Exception:
+                tmp_bank.unlink(missing_ok=True)
+                raise
+
+            # Step 2: Transactional swap on disk with rollback on register failure
+            shutil.copy2(bank_path.resolve(), pre_swap_bak)
+            try:
+                os.replace(tmp_bank, bank_path)
+                self._register_and_wait(dep_reg)
+            except Exception as reg_exc:
+                LOG.error("Loom register failed (%s) — rolling back bank %s from backup", reg_exc, bank_path)
+                try:
+                    if pre_swap_bak.exists():
+                        os.replace(pre_swap_bak, bank_path)
+                    # Best-effort restore of previous registration so server doesn't stay empty
+                    self._unregister_cleanly(drain_timeout_s=2.0, abort_timeout_s=5.0)
+                    self._register_and_wait(dep_reg, ready_timeout_s=20.0)
+                except Exception as rb_exc:
+                    LOG.error("Rollback re-register also failed: %s", rb_exc)
+                finally:
+                    tmp_bank.unlink(missing_ok=True)
+                    pre_swap_bak.unlink(missing_ok=True)
+                raise
+            finally:
+                pre_swap_bak.unlink(missing_ok=True)
 
             # Reset local checkpoint/session tracking after Loom model reload
             with self._session_lock:
@@ -830,6 +924,7 @@ class LoomBackend(FOKBackend):
             reload_ms = round((time.perf_counter() - t_reload) * 1000.0, 1)
             return {
                 "mode": "loom_zero_restart_reload",
+                "unregister": unreg_mode,
                 "slot": slot,
                 "name": name,
                 "pack_ms": pack_ms,

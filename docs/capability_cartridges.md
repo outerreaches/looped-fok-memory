@@ -33,14 +33,16 @@ $$\mathcal{L} = \text{CE}(\text{logits}_{\text{ad}}, y_{\text{teacher}}) + \lamb
 - `hidden = 1024`, `lr = 1e-3` (cosine decay), `epochs = 12–18`, `kl_w = 0.05` (`0.10` for `<15K`-token datasets), `norm_w = 0.01`, `weight_decay = 1e-4`.
 - **Target diagnostics:** `||Δh|| / ||h|| ≈ 6–8%`, `Val KL ≈ 0.25–0.50`, `||W_down||_F ≈ 2.3–4.2`.
 
-### Stage 4 — Joint Multi-Turn Pass-0 Skill Router (`server/train_skill_router.py`)
-Train all active skill probes jointly against **cross-domain negatives, homonym/hard negatives** (e.g., iron corrosion *"rust"*, C++/Go/Zig, SymPy), and **multi-turn continuations + topic switches**:
+### Stage 4 — Agent-Agnostic Pass-0 Skill Router (`server/train_skill_router.py`)
+Train skill probes against **cross-domain negatives, homonym/hard negatives** (e.g., iron corrosion *"rust"*, C++/Go/Zig, SymPy), and **multi-turn continuations + topic switches** across the **4-regime agent-agnostic envelope matrix** (`E0` bare, `E1` short assistant, `E2` generic tool-agent system + JSON tools + workspace rules, `E3` multi-turn). By default, `train_skill_router.py` checks positive phrasing diversity (flagging repetitive prefix templates) and applies **cross-slot negative-margin calibration** (aligning max hard-negative OOF logit to `-1.5` and median positive OOF logit to `+4.0` without changing ROC AUC) so independently trained `.fokpkg` cartridges compose cleanly when hot-swapped into any GPU slot:
 
 ```bash
 python3 server/train_skill_router.py \
   --dataset ./skill_router_dataset.json \
   --tokenizer /path/to/tokenizer.json \
   --tap-url http://127.0.0.1:8196 \
+  --regimes E0,E1,E2 \
+  --export-probes-dir ./probes \
   --out ./joint_skill_router.npz
 ```
 
@@ -79,5 +81,5 @@ python3 -m looped_fok.proxy \
 1. **Silent bit-identity:** `fok_ctrl = 0` matches base Inkling 2 Mini bit-for-bit.
 2. **Hard-negative immunity:** Homonyms (e.g. *"how rust forms on iron"*) and near-domain languages (C++/Go/SymPy) stay `skill=None`.
 3. **Multi-turn continuity & topic switch:** Follow-up turns stay in-slot; unrelated topic switches drop to `skill=None` immediately.
-4. **Executable held-out gain:** Verify `pass@1` improvement on a disjoint, oracle-graded held-out suite (`n >= 25`).
-5. **Tool-call preservation:** Verify valid `tool_calls` JSON when `tools` schemas are passed alongside an active skill slot.
+4. **Executable held-out gain (uncapped):** Verify `pass@1` improvement on a disjoint, oracle-graded held-out suite (`n >= 20`) at `reasoning_effort="high"` and `max_tokens >= 16384`.
+5. **Tool-call & Read-FOK composition:** Verify valid `tool_calls` JSON when `tools` schemas are passed alongside an active skill slot, and verify pinned / `X-Fok-Skill` cartridges compose with Read-FOK `[FOK_MEMORY]` payloads rather than being overridden by Slot 0.

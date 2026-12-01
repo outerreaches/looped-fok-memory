@@ -994,9 +994,24 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
 
     // Left: Cartridge Bay + Hot-Swap Shelf
     const cart = snap.cartridges || {};
+    const routeState = (snap.upstream && snap.upstream.registration) || '';
     document.getElementById('skillsStatus').textContent = cart.swap_in_progress
       ? 'SWAPPING GPU...'
-      : (snap.enable_skills ? 'STAGE H ARMED' : 'SKILLS STANDBY');
+      : (routeState && routeState !== 'ready'
+        ? `LOOM: ${routeState.toUpperCase()}`
+        : (snap.enable_skills ? 'STAGE H ARMED' : 'SKILLS STANDBY'));
+    if (cart.last_swap_error) {
+      const e = cart.last_swap_error;
+      const cm = document.getElementById('cartMsg');
+      cm.style.color = 'var(--red)';
+      cm.textContent = `SWAP ERR (${(e.cartridge || '').toUpperCase()}→S${e.slot}): ${String(e.error || '').slice(0, 72)}`;
+    } else if (cart.bank_audit && cart.bank_audit.reconciled && cart.bank_audit.reconciled.length) {
+      const cm = document.getElementById('cartMsg');
+      if (!cm.textContent) {
+        cm.style.color = 'var(--amber)';
+        cm.textContent = `SYNCED ${cart.bank_audit.reconciled.length} SLOT(S) FROM LIVE BANK`;
+      }
+    }
     document.getElementById('bankMeta').innerHTML =
       `<span>BANK: ${esc((man.name || 'DEFAULT').toUpperCase())}</span><span>α=${man.alpha ?? 0.35} · ${esc((man.reader || 'mlp').toUpperCase())} · S=${man.scope ?? 6}</span>`;
 

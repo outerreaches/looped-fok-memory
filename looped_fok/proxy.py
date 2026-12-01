@@ -100,13 +100,38 @@ def _has_multimodal_parts(content: Any) -> bool:
     return False
 
 
+_HARNESS_WRAPPER_PREFIXES = (
+    "<system-reminder>",
+    "<environment_context>",
+    "<workspace_context>",
+    "<user_instructions>",
+    "<agents_md>",
+    "<attached_context>",
+    "current runtime context",
+    "workspace instructions:",
+    "# agents.md",
+)
+
+
+def is_harness_wrapper_text(text: str) -> bool:
+    """Detect generic agent-harness metadata messages appended after the human prompt.
+
+    Agent-agnostic: catches standard wrapper markers used across coding harnesses
+    (dsh, Claude Code, Cursor, Codex, OpenCode) without hardcoding any single agent.
+    """
+    t = (text or "").strip().lower()
+    if not t:
+        return True
+    return any(t.startswith(p) for p in _HARNESS_WRAPPER_PREFIXES)
+
+
 def normalize_loom_payload(
     req_body: dict[str, Any],
     upstream_model: str,
     default_temperature: float | None = None,
     default_top_p: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Normalize OpenAI/dsh request payloads while preserving multimodal image parts.
+    """Normalize OpenAI/agent-harness request payloads while preserving multimodal image parts.
 
     Returns (normalized_payload, is_aux_title_call).
     """
@@ -131,19 +156,26 @@ def normalize_loom_payload(
                 sys_texts.append(sys_txt.lower())
         norm_msgs.append(nm)
 
-    # Harness guard (e.g. dsh): if the harness appends a synthetic runtime-context `user`
-    # message AFTER the actual user message, swap it ahead of the real user message (as
-    # `system` context) so `span_last` (<|message_model|>) sits directly after the real user turn!
-    if (
-        len(norm_msgs) >= 2
-        and norm_msgs[-1].get("role") == "user"
-        and norm_msgs[-2].get("role") == "user"
-        and isinstance(norm_msgs[-1].get("content"), str)
-        and norm_msgs[-1]["content"].lstrip().startswith("Current runtime context")
-    ):
-        rt_ctx = norm_msgs.pop()
-        rt_ctx["role"] = "system"
-        norm_msgs.insert(len(norm_msgs) - 1, rt_ctx)
+    # Agent-agnostic trailing-wrapper guard (dsh, Claude Code, Cursor, Codex, etc.):
+    # If the harness appends one or more synthetic metadata `user` messages (e.g.
+    # `<system-reminder>` AGENTS.md, `Current runtime context`) AFTER the real human
+    # request, promote those wrappers to `system` messages placed AHEAD of the real
+    # human `user` message(s) so Pass-0 (`<|message_model|>`) taps the actual intent!
+    if len(norm_msgs) >= 2 and norm_msgs[-1].get("role") == "user":
+        start = len(norm_msgs) - 1
+        while start > 0 and norm_msgs[start - 1].get("role") == "user":
+            start -= 1
+        tail = norm_msgs[start:]
+        if len(tail) >= 2 and is_harness_wrapper_text(extract_user_text(tail[-1])):
+            wrappers = [m for m in tail if is_harness_wrapper_text(extract_user_text(m))]
+            humans = [m for m in tail if not is_harness_wrapper_text(extract_user_text(m))]
+            if wrappers and humans:
+                promoted = []
+                for w in wrappers:
+                    wc = dict(w)
+                    wc["role"] = "system"
+                    promoted.append(wc)
+                norm_msgs = norm_msgs[:start] + promoted + humans
 
     out: dict[str, Any] = {"model": upstream_model, "messages": norm_msgs, "stream": True}
     for k in (
@@ -196,6 +228,51 @@ AUTO_LEARN_SYS = (
 )
 
 
+def extract_effective_user_text(norm_msgs: list[dict[str, Any]]) -> str:
+    """Return the latest real human user message, skipping trailing harness wrapper blocks."""
+    if not norm_msgs:
+        return ""
+    # Walk backward across the trailing contiguous run of user messages first
+    idx = len(norm_msgs) - 1
+    fallback = ""
+    while idx >= 0 and norm_msgs[idx].get("role") == "user":
+        txt = extract_user_text(norm_msgs[idx]).strip()
+        if not fallback and txt:
+            fallback = txt
+        if txt and not is_harness_wrapper_text(txt):
+            return txt
+        idx -= 1
+    return fallback
+
+
+def build_probe_payload(base_payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Ensure the real human user request sits at the Pass-0 tap boundary when harnesses append wrappers.
+
+    Only inspects the trailing contiguous run of `role == "user"` messages. If trailing harness
+    wrappers (e.g. `<system-reminder>`, `Current runtime context`) follow the real human turn,
+    reorders ONLY that trailing user run as `[wrappers..., real_user_msgs...]` on a shallow copy
+    for `probe_turn`. Returns `(probe_payload, was_reordered)`.
+    """
+    msgs = base_payload.get("messages") or []
+    if len(msgs) < 2 or msgs[-1].get("role") != "user":
+        return base_payload, False
+    # Find start of trailing contiguous user-role block
+    start = len(msgs) - 1
+    while start > 0 and msgs[start - 1].get("role") == "user":
+        start -= 1
+    tail = msgs[start:]
+    if len(tail) < 2 or not is_harness_wrapper_text(extract_user_text(tail[-1])):
+        return base_payload, False
+    wrappers = [m for m in tail if is_harness_wrapper_text(extract_user_text(m))]
+    humans = [m for m in tail if not is_harness_wrapper_text(extract_user_text(m))]
+    if not humans or not wrappers:
+        return base_payload, False
+    reordered_msgs = list(msgs[:start]) + wrappers + humans
+    probe_payload = dict(base_payload)
+    probe_payload["messages"] = reordered_msgs
+    return probe_payload, True
+
+
 def analyze_tool_exploration(norm_msgs: list[dict[str, Any]]) -> tuple[int, str, list[str]]:
     """Count tool results since the last user turn and extract the triggering user text + invoked tool names."""
     if not norm_msgs or norm_msgs[-1].get("role") != "tool":
@@ -204,11 +281,17 @@ def analyze_tool_exploration(norm_msgs: list[dict[str, Any]]) -> tuple[int, str,
     tool_names: list[str] = []
     seen_tools: set[str] = set()
     trigger_user = ""
+    fallback_user = ""
     for m in reversed(norm_msgs):
         role = m.get("role")
         if role == "user":
-            trigger_user = extract_user_text(m).strip()
-            break
+            txt = extract_user_text(m).strip()
+            if not fallback_user and txt:
+                fallback_user = txt
+            if txt and not is_harness_wrapper_text(txt):
+                trigger_user = txt
+                break
+            continue
         if role == "tool":
             tool_count += 1
             nm = str(m.get("name") or "").strip()
@@ -216,6 +299,8 @@ def analyze_tool_exploration(norm_msgs: list[dict[str, Any]]) -> tuple[int, str,
                 seen_tools.add(nm)
                 tool_names.append(nm)
         elif role == "assistant":
+            if fallback_user:
+                break
             for tc in m.get("tool_calls") or []:
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
                 nm = str(fn.get("name") or "").strip()
@@ -223,7 +308,7 @@ def analyze_tool_exploration(norm_msgs: list[dict[str, Any]]) -> tuple[int, str,
                     seen_tools.add(nm)
                     tool_names.append(nm)
     tool_names.reverse()
-    return tool_count, trigger_user, tool_names
+    return tool_count, trigger_user or fallback_user, tool_names
 
 
 def build_write_context(
@@ -232,7 +317,7 @@ def build_write_context(
     max_user_chars: int = 4000,
 ) -> str:
     """Build recent conversation context for Write-FOK extraction (bounded for fast background extraction)."""
-    user_text = extract_user_text(norm_msgs[-1]) if norm_msgs else ""
+    user_text = extract_effective_user_text(norm_msgs) if norm_msgs else ""
     if len(user_text) > max_user_chars:
         head = max_user_chars * 3 // 5
         tail = max_user_chars - head
@@ -1422,7 +1507,7 @@ def make_handler(state: FOKProxyState):
 
             # Agentic Loop Guard: only fresh user turns (non-auxiliary) engage Read+Write FOK!
             is_user_turn = (not is_aux) and bool(norm_msgs) and (norm_msgs[-1].get("role") == "user")
-            user_text = extract_user_text(norm_msgs[-1]) if is_user_turn else ""
+            user_text = extract_effective_user_text(norm_msgs) if is_user_turn else ""
 
             if not is_user_turn:
                 reason = "aux" if is_aux else str(norm_msgs[-1].get("role") if norm_msgs else "empty")
@@ -1490,9 +1575,13 @@ def make_handler(state: FOKProxyState):
             explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
             use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and explicit_skill is None and skill_hdr != "memory")
 
+            probe_payload, reordered_for_probe = build_probe_payload(base_payload)
+            if reordered_for_probe:
+                LOG.info("Reordered trailing harness wrapper messages before human request for Pass-0 probe (q=%r)", user_text[:60])
+
             try:
                 probe = state.backend.probe_turn(
-                    base_payload,
+                    probe_payload,
                     has_memories=has_mem,
                     enable_skill_gate=use_gpu_skill_gate,
                     manifest=state.manifest,
@@ -1515,14 +1604,14 @@ def make_handler(state: FOKProxyState):
             gpu_skill = sig.skill
             sig_ms = sig.latency_ms
 
+            # Explicit (header or dashboard-pinned) skills compose with Read/Write FOK instead of being dropped!
             chosen_skill: SkillSlotSpec | None = None
             skill_source = "pass0_gpu"
-            if not did_read and not did_write:
-                if explicit_skill is not None:
-                    chosen_skill = explicit_skill
-                    skill_source = explicit_source
-                elif gpu_skill is not None:
-                    chosen_skill = gpu_skill
+            if explicit_skill is not None:
+                chosen_skill = explicit_skill
+                skill_source = explicit_source
+            elif (not did_read and not did_write) and gpu_skill is not None:
+                chosen_skill = gpu_skill
 
             # Query any mounted .fokpkg v2 reference/hybrid cartridges
             ref_block, ref_meta = state.cartridges.retrieve_reference_context(
@@ -1540,14 +1629,15 @@ def make_handler(state: FOKProxyState):
                 category=routed_cat,
                 skill_slot=chosen_skill.slot if chosen_skill else None,
                 skill_source=skill_source if chosen_skill else ("ref_cartridge" if ref_meta else None),
-                in_pass=bool(chosen_skill and not ref_block and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
+                in_pass=bool(chosen_skill and not ref_block and not reordered_for_probe and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
                 scope=str(write_meta.get("scope", "default")),
                 query_preview=q_prev,
             )
             LOG.info(
-                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s refs=%s (%.1f ms, has_mem=%s, q=%r)",
+                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s(%s) refs=%s (%.1f ms, has_mem=%s, q=%r)",
                 sig.raw_token, int(did_read), int(did_write), routed_cat,
                 chosen_skill.name if chosen_skill else None,
+                skill_source if chosen_skill else "-",
                 [m["cartridge"] for m in ref_meta] if ref_meta else [],
                 sig_ms, has_mem, user_text[:60],
             )
@@ -1570,7 +1660,7 @@ def make_handler(state: FOKProxyState):
 
             # Quadrant (0, 0): Hybrid / Skill Dispatch, Reference-Only Cartridge, OR Zero-Copy Silent Passthrough
             if not did_read and not did_write:
-                if chosen_skill is not None and (bool(ref_block) or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
+                if chosen_skill is not None and (bool(ref_block) or reordered_for_probe or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
                     probe.close()
                     t_rep = time.perf_counter()
                     replay_payload = _with_cartridge_refs(base_payload, ref_block)
@@ -1612,6 +1702,24 @@ def make_handler(state: FOKProxyState):
                                 self._stream_passthrough(resp_ref)
                             else:
                                 self._send_json(200, self._collect_non_stream(resp_ref))
+                    except UpstreamHTTPError as e:
+                        state.telemetry.record_error("upstream")
+                        self._send_json(e.status_code, {"error": e.body})
+                    except Exception as e:
+                        state.telemetry.record_error("upstream")
+                        self._send_json(502, {"error": str(e)})
+                    return
+
+                # If we reordered trailing wrappers solely for the Pass-0 probe, stream untouched base_payload
+                # so the client's exact message ordering & multi-turn KV prefix stay 100% intact.
+                if reordered_for_probe:
+                    probe.close()
+                    try:
+                        with state.backend.open_passthrough(base_payload) as resp_orig:
+                            if want_stream:
+                                self._stream_passthrough(resp_orig)
+                            else:
+                                self._send_json(200, self._collect_non_stream(resp_orig))
                     except UpstreamHTTPError as e:
                         state.telemetry.record_error("upstream")
                         self._send_json(e.status_code, {"error": e.body})
@@ -1663,11 +1771,25 @@ def make_handler(state: FOKProxyState):
 
             inline_buf = ""
             write_dispatched = False
+            replay_base = _with_cartridge_refs(base_payload, ref_block)
             try:
-                if skip_slot0_write_only:
+                if chosen_skill is not None:
+                    # Compose Read/Write-FOK memories (`fok_prefill`) WITH the active pinned/header Skill Cartridge!
+                    LOG.info(
+                        "FOK Memory + Skill Composed (%s): R=%d W=%d skill=%s slot=%d scale=%.2f refs=%s",
+                        skill_source, int(did_read), int(did_write), chosen_skill.name,
+                        chosen_skill.slot, chosen_skill.scale, [m["cartridge"] for m in ref_meta] if ref_meta else [],
+                    )
+                    replay_ctx = state.backend.open_adapter_replay(
+                        replay_base,
+                        slot=chosen_skill.slot,
+                        scale=chosen_skill.scale,
+                        fok_prefill=fok_prefill,
+                    )
+                elif skip_slot0_write_only:
                     LOG.info("Write-FOK (0,1) zero-scale replay with memory note (tools=%s, chars=%d) + async extractor", bool(base_payload.get("tools")), total_prompt_chars)
                     replay_ctx = state.backend.open_adapter_replay(
-                        base_payload,
+                        replay_base,
                         slot=state.memory_slot_id,
                         scale=0.0,
                         fok_prefill=fok_prefill,
@@ -1676,14 +1798,14 @@ def make_handler(state: FOKProxyState):
                     # Deep-context Read-FOK: inject grounded memories via fok_prefill without Slot 0 logit shift
                     LOG.info("Read-FOK deep-context replay (chars=%d): fok_prefill with scale=0.0", total_prompt_chars)
                     replay_ctx = state.backend.open_adapter_replay(
-                        base_payload,
+                        replay_base,
                         slot=state.memory_slot_id,
                         scale=0.0,
                         fok_prefill=fok_prefill,
                     )
                 else:
                     replay_ctx = state.backend.open_adapter_replay(
-                        base_payload,
+                        replay_base,
                         slot=state.memory_slot_id,
                         scale=state.memory_slot_scale,
                         fok_prefill=fok_prefill,

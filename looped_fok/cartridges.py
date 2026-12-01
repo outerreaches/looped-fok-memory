@@ -235,6 +235,8 @@ class CartridgeManager:
         self._pinned_skill: str | None = None  # None = auto, "off" = disabled, "<name>" = pinned
         self._swap_in_progress: bool = False
         self._last_swap: dict[str, Any] | None = None
+        self._last_swap_error: dict[str, Any] | None = None
+        self._bank_audit: dict[str, Any] | None = None
 
         # Pre-seed slot map from initial manifest
         for sp in manifest.slots.values():
@@ -243,6 +245,7 @@ class CartridgeManager:
 
         if self.cartridge_dir is not None:
             self.rescan()
+            self.audit_bank_sync()
 
     # ------------------------------------------------------------------
     # Discovery & Inspection
@@ -290,6 +293,99 @@ class CartridgeManager:
     def get_record(self, name: str) -> CartridgeRecord | None:
         with self._lock:
             return self._catalog.get(name.strip().lower())
+
+    def audit_bank_sync(self) -> dict[str, Any] | None:
+        """Compare actual GPU bank rows (`fok.ad_wg[1..3]`) against `.fokpkg` shelf and reconcile manifest.
+
+        Prevents manifest/dashboard drift after crashes or restarts where disk bank differs from startup defaults.
+        """
+        if self.backend is None or not hasattr(self.backend, "read_bank_slot_weights"):
+            return None
+        info = self.backend.read_bank_slot_weights()
+        if not info or info.get("ad_wg") is None:
+            return None
+        bank_wg = np.asarray(info["ad_wg"], dtype=np.float32)
+        n_slots = int(bank_wg.shape[0])
+        if n_slots < 2:
+            return None
+
+        # Build normalized flat signature vector per shelf adapter (first 16 rows is fast & unique)
+        shelf_sigs: dict[str, tuple[CartridgeRecord, np.ndarray]] = {}
+        with self._lock:
+            recs = [r for r in self._catalog.values() if r.verified and r.has_adapter]
+        for rec in recs:
+            try:
+                with zipfile.ZipFile(rec.path, "r") as zf:
+                    wg, _, _ = load_adapter_weights_from_bytes(zf.read("adapter.gguf"), target_h=int(bank_wg.shape[1]))
+                v = wg[:16].reshape(-1).astype(np.float64)
+                nrm = float(np.linalg.norm(v))
+                if nrm > 1e-9:
+                    shelf_sigs[rec.name] = (rec, v / nrm)
+            except Exception:
+                continue
+
+        if not shelf_sigs:
+            return None
+
+        reconciled: list[dict[str, Any]] = []
+        slot_report: dict[str, Any] = {}
+        with self._lock:
+            for slot in range(1, n_slots):
+                row_v = bank_wg[slot, :16].reshape(-1).astype(np.float64)
+                rn = float(np.linalg.norm(row_v))
+                if rn <= 1e-9:
+                    slot_report[str(slot)] = {"matched": None, "cos": 0.0, "status": "empty"}
+                    continue
+                row_u = row_v / rn
+                best_name: str | None = None
+                best_rec: CartridgeRecord | None = None
+                best_cos = -1.0
+                for cname, (crec, cvec) in shelf_sigs.items():
+                    c = float(np.dot(row_u, cvec))
+                    if c > best_cos:
+                        best_cos = c
+                        best_name = cname
+                        best_rec = crec
+                cur_name = self._slot_to_cartridge.get(slot)
+                slot_report[str(slot)] = {
+                    "manifest_before": cur_name,
+                    "matched": best_name if best_cos >= 0.995 else None,
+                    "cos": round(best_cos, 4),
+                }
+                if best_name is not None and best_rec is not None and best_cos >= 0.995:
+                    if cur_name != best_name:
+                        # Reconcile manifest to actual bank weights!
+                        for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == slot]:
+                            if k_old != "memory":
+                                self.manifest.slots.pop(k_old, None)
+                        sentinel = f"<|unused_{200024 + slot}|>" if slot <= 3 else None
+                        # Handle duplicate cartridge loaded in two slots without key collision
+                        slot_key = best_name if best_name not in self.manifest.slots else f"{best_name}_s{slot}"
+                        self.manifest.slots[slot_key] = SkillSlotSpec(
+                            name=slot_key,
+                            slot=slot,
+                            scale=best_rec.recommended_scale,
+                            sentinel_token=sentinel,
+                            description=best_rec.description or f"Reconciled {best_rec.kind} cartridge",
+                        )
+                        self._slot_to_cartridge[slot] = slot_key
+                        self._slot_scales[slot] = best_rec.recommended_scale
+                        reconciled.append({"slot": slot, "from": cur_name, "to": slot_key, "cos": round(best_cos, 4)})
+                    if best_rec.has_memories and best_name not in self._mounted_refs:
+                        try:
+                            self.mount_reference(best_name)
+                        except Exception:
+                            pass
+
+            self._bank_audit = {
+                "ts": time.time(),
+                "bank_path": info.get("bank_path"),
+                "slots": slot_report,
+                "reconciled": reconciled,
+            }
+            if reconciled:
+                LOG.warning("Bank-to-manifest startup audit reconciled %d drifted slot(s): %s", len(reconciled), reconciled)
+            return self._bank_audit
 
     # ------------------------------------------------------------------
     # Instant (<2ms) Reference-Only / Hybrid DB Hot-Mount & Retrieval
@@ -445,7 +541,9 @@ class CartridgeManager:
         eff_scale = max(0.0, min(1.15, eff_scale))
 
         t0 = time.perf_counter()
-        with self._swap_lock:
+        if not self._swap_lock.acquire(blocking=False):
+            raise RuntimeError("Another GPU cartridge hot-swap is already in progress; wait a few seconds and retry.")
+        try:
             with self._lock:
                 self._swap_in_progress = True
             try:
@@ -474,7 +572,6 @@ class CartridgeManager:
                 # Update live manifest & hybrid reference mounts atomically
                 with self._lock:
                     prev_name = self._slot_to_cartridge.get(slot)
-                    # Remove any existing manifest entry occupying `slot` or sharing `key`
                     for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == slot or k == key]:
                         if k_old != "memory":
                             self.manifest.slots.pop(k_old, None)
@@ -489,7 +586,6 @@ class CartridgeManager:
                     self._slot_to_cartridge[slot] = key
                     self._slot_scales[slot] = eff_scale
 
-                    # Auto-unmount previous hybrid ref if replaced, auto-mount new hybrid ref
                     if prev_name and prev_name != key:
                         prev_rec = self._catalog.get(prev_name)
                         if prev_rec and prev_rec.kind == "hybrid" and prev_name in self._mounted_refs:
@@ -499,6 +595,7 @@ class CartridgeManager:
                         ref_info = self.mount_reference(key)
 
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    self._last_swap_error = None
                     self._last_swap = {
                         "ts": time.time(),
                         "cartridge": key,
@@ -519,9 +616,20 @@ class CartridgeManager:
                     "reference": ref_info,
                     "backend": backend_res,
                 }
+            except Exception as exc:
+                with self._lock:
+                    self._last_swap_error = {
+                        "ts": time.time(),
+                        "cartridge": key,
+                        "slot": slot,
+                        "error": str(exc),
+                    }
+                raise
             finally:
                 with self._lock:
                     self._swap_in_progress = False
+        finally:
+            self._swap_lock.release()
 
     # ------------------------------------------------------------------
     # Live Config Controls (Scale Sliders, Pinning)
@@ -610,6 +718,8 @@ class CartridgeManager:
                 "max_slots": int(caps.extra.get("max_slots", 4)) if caps else 4,
                 "swap_in_progress": self._swap_in_progress,
                 "last_swap": self._last_swap,
+                "last_swap_error": self._last_swap_error,
+                "bank_audit": self._bank_audit,
                 "active_slots": active_slots,
                 "mounted_references": [
                     {"name": h.name, "scope": h.scope, "kind": h.kind, "cards": h.card_count}

@@ -22,13 +22,19 @@ from looped_fok.backends.base import (
     ListByteStream,
     ProbeStreamResult,
 )
+from looped_fok.backends.loom import LoomBackend
 from looped_fok.cartridges import (
     CartridgeManager,
     build_fokpkg_v2,
     verify_fokpkg_v2,
 )
 from looped_fok.manifest import BankManifest
-from looped_fok.proxy import FOKProxyState, make_handler
+from looped_fok.proxy import (
+    FOKProxyState,
+    build_probe_payload,
+    extract_effective_user_text,
+    make_handler,
+)
 from looped_fok.sqlite_store import SQLiteMemoryStore
 from looped_fok.store import MemoryItem, ScopePolicyFilter
 
@@ -78,12 +84,21 @@ def _make_probe_npz(path: Path, seed: int = 0) -> Path:
 
 
 class _MockHotSwapBackend(FOKBackend):
-    def __init__(self) -> None:
+    def __init__(self, *, force_did_read: bool = False, bank_weights: np.ndarray | None = None) -> None:
         self.swaps: list[dict] = []
+        self.force_did_read = force_did_read
+        self._bank_weights = bank_weights
+        self.last_probe_payload: dict | None = None
         self.last_replay_payload: dict | None = None
         self.last_replay_slot: int | None = None
         self.last_replay_scale: float | None = None
+        self.last_replay_prefill: str | None = None
         self.last_passthrough_payload: dict | None = None
+
+    def read_bank_slot_weights(self) -> dict | None:
+        if self._bank_weights is None:
+            return None
+        return {"bank_path": "/mock/bank.gguf", "ad_wg": self._bank_weights}
 
     def capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
@@ -112,8 +127,14 @@ class _MockHotSwapBackend(FOKBackend):
         return self._sse("PASSTHROUGH_OK")
 
     def probe_turn(self, base_payload: dict, *, has_memories: bool, enable_skill_gate: bool, manifest: BankManifest) -> ProbeStreamResult:
+        self.last_probe_payload = base_payload
         return ProbeStreamResult(
-            signal=FOKSignal(did_read=False, did_write=False, latency_ms=1.0),
+            signal=FOKSignal(
+                did_read=self.force_did_read,
+                did_write=False,
+                routed_category="project_state" if self.force_did_read else None,
+                latency_ms=1.0,
+            ),
             prebuffered_sse=[],
             stream=self._sse("BASE_OK"),
         )
@@ -122,6 +143,7 @@ class _MockHotSwapBackend(FOKBackend):
         self.last_replay_payload = base_payload
         self.last_replay_slot = slot
         self.last_replay_scale = scale
+        self.last_replay_prefill = fok_prefill
         return self._sse(f"REPLAY_SLOT_{slot}_SC_{scale:.2f}")
 
     def run_completion(self, payload: dict) -> dict:
@@ -274,6 +296,255 @@ class TestHotSwapCartridges(unittest.TestCase):
                 srv.shutdown()
                 state.close()
                 srv.server_close()
+
+    def test_read_fok_composes_with_pinned_skill(self) -> None:
+        """Pinned/header skill MUST compose with Read-FOK memories instead of being overridden by Slot 0."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shelf = tmp_path / "shelf"
+            shelf.mkdir()
+            hw_gg = _make_adapter_gguf(tmp_path / "hw.gguf", h=16, seed=7)
+            build_fokpkg_v2(
+                shelf / "humanwrite-v2.fokpkg", name="humanwrite-v2", scope="style:hw",
+                kind="style", recommended_scale=1.0, adapter_gguf=hw_gg,
+            )
+            backend = _MockHotSwapBackend(force_did_read=True)
+            state = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=True, backend=backend, manifest=BankManifest.default(), cartridge_dir=shelf,
+            )
+            state.store.add(MemoryItem(
+                "m_01", "project_state", "moonshine_overview",
+                "Moonshine streams Kimi K3 SafeTensors on AMD Strix Halo.", ["moonshine", "project"],
+                {"tenant_id": "default", "scope": "default"},
+            ))
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                _http_json(f"{base_url}/fok/cartridges/mount", "POST", {"name": "humanwrite-v2", "slot": 1, "scale": 0.95})
+                _http_json(f"{base_url}/fok/cartridges/config", "PATCH", {"pinned_skill": "humanwrite-v2"})
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Write a Twitter thread about Moonshine"}]},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(backend.last_replay_slot, 1)
+                self.assertAlmostEqual(backend.last_replay_scale, 0.95, places=6)
+                self.assertIsNotNone(backend.last_replay_prefill)
+                self.assertIn("Moonshine streams Kimi K3", backend.last_replay_prefill)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+
+    def test_trailing_harness_wrapper_reordering_and_effective_user_text(self) -> None:
+        """Trailing <system-reminder> / runtime context user turns must not hide the human request from Pass-0 or FTS."""
+        msgs = [
+            {"role": "system", "content": "You are an autonomous coding agent."},
+            {"role": "user", "content": "Create a self-contained Three.js voxel lighthouse HTML page."},
+            {"role": "user", "content": "<system-reminder>\n# AGENTS.md workspace instructions\n</system-reminder>"},
+            {"role": "user", "content": "Current runtime context: file policy = workspace-write; approval = ask."},
+        ]
+        self.assertEqual(
+            extract_effective_user_text(msgs),
+            "Create a self-contained Three.js voxel lighthouse HTML page.",
+        )
+        probe_p, reordered = build_probe_payload({"model": "m", "messages": msgs})
+        self.assertTrue(reordered)
+        self.assertEqual(
+            probe_p["messages"][-1]["content"],
+            "Create a self-contained Three.js voxel lighthouse HTML page.",
+        )
+        self.assertEqual(len(probe_p["messages"]), 4)
+
+        # Verify proxy passes reordered tail to probe_turn while preserving untouched base_payload on (0,0) passthrough!
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            backend = _MockHotSwapBackend(force_did_read=False)
+            state = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=True, backend=backend, manifest=BankManifest.default(),
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": msgs},
+                )
+                self.assertEqual(code, 200)
+                # Both <system-reminder> and Current runtime context were promoted to system AHEAD of the real user turn!
+                p_msgs = backend.last_probe_payload["messages"]
+                self.assertEqual(len(p_msgs), 4)
+                self.assertEqual([m["role"] for m in p_msgs], ["system", "system", "system", "user"])
+                self.assertIn("lighthouse", p_msgs[-1]["content"])
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+
+    def test_startup_bank_audit_reconciles_drifted_slot(self) -> None:
+        """If disk bank Slot 2 holds humanwrite-v2 while manifest defaults to threejs, startup audit reconciles it."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shelf = tmp_path / "shelf"
+            shelf.mkdir()
+            g_rust = _make_adapter_gguf(tmp_path / "rust.gguf", h=16, seed=11)
+            g_hw = _make_adapter_gguf(tmp_path / "hw.gguf", h=16, seed=22)
+            build_fokpkg_v2(shelf / "rust.fokpkg", name="rust", scope="s:r", kind="skill", recommended_scale=1.0, adapter_gguf=g_rust)
+            build_fokpkg_v2(shelf / "humanwrite-v2.fokpkg", name="humanwrite-v2", scope="s:hw", kind="style", recommended_scale=1.0, adapter_gguf=g_hw)
+
+            # Build simulated 4-slot bank where Slot 1=rust, Slot 2=humanwrite-v2 (drifted from default 'threejs'!)
+            r1 = {t.name: np.array(t.data, dtype=np.float32) for t in gguf.GGUFReader(str(g_rust)).tensors}["fok.ad_wg"]
+            r2 = {t.name: np.array(t.data, dtype=np.float32) for t in gguf.GGUFReader(str(g_hw)).tensors}["fok.ad_wg"]
+            bank_wg = np.zeros((4, 16, 2304), dtype=np.float32)
+            bank_wg[1] = r1
+            bank_wg[2] = r2
+
+            backend = _MockHotSwapBackend(bank_weights=bank_wg)
+            mgr = CartridgeManager(manifest=BankManifest.default(), cartridge_dir=shelf, backend=backend)
+            snap = mgr.snapshot(enable_skills=True)
+            slot2 = next(s for s in snap["active_slots"] if s["slot"] == 2)
+            self.assertEqual(slot2["name"], "humanwrite-v2")
+            self.assertEqual(len(snap["bank_audit"]["reconciled"]), 1)
+            mgr.close()
+
+    def test_loom_hot_swap_transactional_rollback_and_409_recovery(self) -> None:
+        """Verify LoomBackend rolls back bank file on register failure and recovers from 409 via abort-unregister."""
+        from http.server import BaseHTTPRequestHandler
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pkg_dir = tmp_path / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "model.json").write_text("{}", encoding="utf-8")
+            bank_path = pkg_dir / "fok_coda_adapter.gguf"
+            rng = np.random.default_rng(5)
+            orig_wg = rng.normal(scale=0.01, size=(4, 16, 2304)).astype(np.float32)
+            orig_wu = rng.normal(scale=0.01, size=(4, 16, 2304)).astype(np.float32)
+            orig_wd = rng.normal(scale=0.01, size=(4, 2304, 16)).astype(np.float32)
+            w = gguf.GGUFWriter(str(bank_path), "inkling2_fok_coda_adapter")
+            w.add_tensor("fok.ad_wg", orig_wg); w.add_tensor("fok.ad_wu", orig_wu); w.add_tensor("fok.ad_wd", orig_wd)
+            w.add_tensor("fok.skill_probe_w", np.zeros((3, 4608), dtype=np.float32))
+            w.add_tensor("fok.skill_probe_b", np.full((3,), -5.0, dtype=np.float32))
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            orig_bytes = bank_path.read_bytes()
+
+            dep_path = tmp_path / "deploy.json"
+            dep_path.write_text(json.dumps({"name": "m1", "model": {"path": str(pkg_dir / "model.json")}}))
+
+            sim_state = {"registered": True, "fail_mode": "always_500", "reg_calls": 0, "abort_calls": 0}
+
+            class _FakeLoom(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_GET(self):
+                    data = [{"id": "m1", "loom": {"registration": "ready"}}] if sim_state["registered"] else []
+                    raw = json.dumps({"data": data}).encode()
+                    self.send_response(200); self.end_headers(); self.wfile.write(raw)
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(n).decode()) if n else {}
+                    if self.path == "/v1/models/unregister":
+                        if body.get("mode") == "abort":
+                            sim_state["abort_calls"] += 1
+                        sim_state["registered"] = False
+                        self.send_response(202); self.end_headers(); self.wfile.write(b"{}")
+                    elif self.path == "/v1/models/register":
+                        sim_state["reg_calls"] += 1
+                        if sim_state["fail_mode"] == "always_500" and sim_state["reg_calls"] == 1:
+                            self.send_response(500); self.end_headers(); self.wfile.write(b'{"error":"boom"}')
+                        elif sim_state["fail_mode"] == "409_once" and sim_state["reg_calls"] == 1:
+                            sim_state["registered"] = True
+                            self.send_response(409); self.end_headers(); self.wfile.write(b'{"error":"already registered"}')
+                        else:
+                            sim_state["registered"] = True
+                            self.send_response(202); self.end_headers(); self.wfile.write(b"{}")
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLoom)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                lb = LoomBackend(base_url=f"http://127.0.0.1:{port}", model="m1", deploy_json=dep_path)
+                new_wg = np.ones((16, 2304), dtype=np.float32) * 0.42
+                new_wu = np.ones((16, 2304), dtype=np.float32) * 0.42
+                new_wd = np.ones((2304, 16), dtype=np.float32) * 0.42
+
+                # Case A: register 500 -> bank MUST be rolled back identically to pre-swap!
+                with self.assertRaises(RuntimeError):
+                    lb.hot_swap_slot(2, name="bad", wg=new_wg, wu=new_wu, wd=new_wd)
+                self.assertEqual(bank_path.read_bytes(), orig_bytes)
+
+                # Case B: register 409 once -> recovers cleanly via retry & commits new weights!
+                sim_state["fail_mode"] = "409_once"
+                sim_state["reg_calls"] = 0
+                sim_state["registered"] = True
+                res = lb.hot_swap_slot(2, name="good", wg=new_wg, wu=new_wu, wd=new_wd)
+                self.assertEqual(res["slot"], 2)
+                self.assertEqual(sim_state["reg_calls"], 2)
+                t_after = {t.name: np.array(t.data, dtype=np.float32) for t in gguf.GGUFReader(str(bank_path)).tensors}
+                self.assertTrue(np.allclose(t_after["fok.ad_wg"][2], new_wg))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_agent_agnostic_router_trainer_envelopes_and_calibration(self) -> None:
+        """Verify 4-regime envelopes are agent-agnostic, flag prefix bias, and calibrate cross-slot margins."""
+        import importlib.util
+
+        trainer_path = Path(__file__).resolve().parent.parent / "server" / "train_skill_router.py"
+        spec = importlib.util.spec_from_file_location("train_skill_router", trainer_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        variants = mod.render_variants("Write a Three.js lighthouse scene")
+        self.assertEqual(len(variants), 5)  # E0(2) + E1(1) + E2(2)
+        joined = "\n".join(variants).lower()
+        # Must NOT contain client-specific harness branding.
+        for forbidden in ("deepseek harness", "dsh", "claude code", "cursor"):
+            self.assertNotIn(forbidden, joined)
+        # Every variant must end with the user prompt right before <|message_model|>.
+        for v in variants:
+            self.assertIn("Write a Three.js lighthouse scene<|end_message|><|message_model|>", v)
+
+        mt = mod.render_multiturn_variants("Draft a tweet thread", "Here is a draft.", "Make it punchier.")
+        self.assertEqual(len(mt), 3)
+
+        # Prefix-bias check catches single-template prompts like "Spark: ..."
+        ok_bad, msg_bad = mod.check_prompt_diversity(["Spark: one", "Spark: two", "Spark: three", "Spark: four", "Other"])
+        self.assertFalse(ok_bad)
+        self.assertIn("spark:", msg_bad)
+        ok_good, _ = mod.check_prompt_diversity([
+            "Write a short thread on local AI",
+            "Can you rewrite this paragraph to sound human?",
+            "Hey, draft a launch post for our open-core project",
+            "Polish these release notes without corporate buzzwords",
+        ])
+        self.assertTrue(ok_good)
+
+        # Cross-slot affine calibration aligns max hard negative -> -1.5 and median positive -> +4.0
+        rng = np.random.default_rng(7)
+        w_raw = rng.normal(size=(4608,)).astype(np.float32)
+        b_raw = 1.193  # e.g. hot rust probe bias
+        oof = np.array([-3.0, -1.2, -0.4, 0.5, 4.0, 6.0, 8.0, 10.0], dtype=np.float64)
+        yb = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int32)
+        w_cal, b_cal, meta = mod.calibrate_probe_margin(
+            w_raw, b_raw, oof, yb, target_neg_margin=-1.5, target_pos_median=4.0
+        )
+        self.assertGreater(meta["gamma"], 0.0)
+        self.assertAlmostEqual(meta["cal_neg_max"], -1.5, places=3)
+        self.assertAlmostEqual(meta["cal_pos_med"], 4.0, places=3)
+        self.assertEqual(meta["cal_fp"], 0)
+        self.assertEqual(meta["cal_tp"], 4)
+        self.assertTrue(np.allclose(w_cal, w_raw * meta["gamma"], rtol=1e-4, atol=1e-5))
+        self.assertAlmostEqual(b_cal, meta["gamma"] * b_raw + meta["delta"], places=4)
 
 
 if __name__ == "__main__":
