@@ -35,9 +35,10 @@ NEUTRAL_SYS = "You are a helpful assistant."
 
 EXTRACTOR_SYS = (
     "You are a precise memory-store updater for an AI assistant. "
-    "Given the user's latest message and the list of currently active memories, output ONLY a valid JSON array "
-    "of memory operations (`add`, `update`, or `delete`) for durable project facts, safety constraints, "
-    "schedules, or user preferences explicitly stated by the user.\n"
+    "Given the user's latest message, optional immediately preceding assistant summary, and the list of currently active memories, "
+    "output ONLY a valid JSON array of memory operations (`add`, `update`, or `delete`) for durable project facts, architecture/stack details, "
+    "safety constraints, schedules, or user preferences either stated by the user OR referenced from the immediately preceding assistant summary "
+    "when the user asks to remember, learn, save, update, or delete them.\n"
     "Rules:\n"
     "- Output ONLY a JSON array — no prose, no explanation.\n"
     "- Each object MUST have keys: `op` (\"add\"|\"update\"|\"delete\"), `target_id` (existing id for update/delete, else null), "
@@ -130,11 +131,10 @@ class UnifiedFOKClient:
                     {"role": "system", "content": EXTRACTOR_SYS},
                     {"role": "user", "content": prompt},
                 ],
-                "reasoning_effort": self.reasoning_effort,
+                "reasoning_effort": "none",
                 "temperature": 0.7,
                 "top_p": 0.95,
-                "max_tokens": 512,
-                "fok_prefill": PF_MM,
+                "max_tokens": 1280,
             }
         )
         raw = ((obj.get("choices") or [{}])[0].get("message") or {}).get("content") or ""

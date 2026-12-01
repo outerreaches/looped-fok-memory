@@ -521,10 +521,12 @@ class TestHardenedProxyAndCLI(unittest.TestCase):
                 # Replay skipped Slot 0 (no fok_ctrl / no Persistent memory note prefill!)
                 self.assertNotIn("fok_ctrl", mock.requests[1])
                 self.assertNotIn("fok_prefill", mock.requests[1])
-                # Background extractor used non-greedy sampling + bounded 512 max_tokens
+                # Background extractor used non-greedy sampling + reasoning_effort=none + 1280 max_tokens
                 ext_req = mock.requests[2]
                 self.assertGreater(ext_req["temperature"], 0.0)
-                self.assertEqual(ext_req["max_tokens"], 512)
+                self.assertEqual(ext_req["reasoning_effort"], "none")
+                self.assertEqual(ext_req["max_tokens"], 1280)
+                self.assertNotIn("fok_prefill", ext_req)
             finally:
                 srv.shutdown()
                 state.close()

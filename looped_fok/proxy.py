@@ -175,7 +175,7 @@ def normalize_loom_payload(
 
 def build_write_context(
     norm_msgs: list[dict[str, Any]],
-    max_prev_chars: int = 2400,
+    max_prev_chars: int = 3200,
     max_user_chars: int = 4000,
 ) -> str:
     """Build recent conversation context for Write-FOK extraction (bounded for fast background extraction)."""
@@ -539,7 +539,7 @@ class FOKProxyState:
                 f"Currently active memories:\n{json.dumps(active_dump, indent=2)}\n\n"
                 f"{write_context}\n\n"
                 "Rules: emit at most 4 concise, 1-sentence operations; output STRICT valid JSON using double quotes for all keys and string delimiters (use backticks inside text values instead of quotes). "
-                "If the latest user message states durable facts OR asks to remember/update/delete facts from the "
+                "If the latest user message states durable facts OR asks to remember/learn/save/update/delete facts from the "
                 "immediately preceding assistant summary, output ONLY the valid JSON array of memory operations:"
             )
             payload = {
@@ -548,19 +548,25 @@ class FOKProxyState:
                     {"role": "system", "content": EXTRACTOR_SYS},
                     {"role": "user", "content": prompt},
                 ],
-                "reasoning_effort": "low",
+                "reasoning_effort": "none",
                 "temperature": 0.7,
                 "top_p": 0.95,
-                "max_tokens": 512,
-                "fok_prefill": PF_MM,
+                "max_tokens": 1280,
                 "stream": False,
             }
             try:
                 obj = self.backend.run_completion(payload)
-                raw = ((obj.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                ch0 = (obj.get("choices") or [{}])[0]
+                msg0 = ch0.get("message") or {}
+                raw = msg0.get("content") or ""
+                rc = msg0.get("reasoning_content") or ""
+                finish_reason = ch0.get("finish_reason")
                 ops = parse_ops_resilient(raw)
-                if not ops and "{" in raw:
-                    LOG.warning("Write extractor returned unparseable JSON (%d chars): %s", len(raw), raw[:300])
+                if finish_reason == "length" or (not ops and (raw.strip() not in ("", "[]") or (not raw.strip() and rc))):
+                    LOG.warning(
+                        "Write extractor diag: ops=%d finish=%s reasoning_chars=%d content_chars=%d preview=%r",
+                        len(ops), finish_reason, len(rc), len(raw), raw[:300],
+                    )
             except Exception as e:
                 LOG.warning("Write extractor failed: %s", e)
                 self.telemetry.record_write_event({

@@ -652,7 +652,6 @@ class LoomBackend(FOKBackend):
         req = dict(payload)
         req["model"] = req.get("model") or self.model
         req["stream"] = False
-        req.setdefault("fok_prefill", PF_MM)
         body = json.dumps(req).encode("utf-8")
         conn = self._connect()
         try:
