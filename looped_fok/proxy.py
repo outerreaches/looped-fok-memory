@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import ast
 from collections import deque
+import hashlib
 import json
 import logging
 import os
@@ -388,6 +389,8 @@ class FOKProxyState:
         self.enable_dashboard = enable_dashboard
         self.dashboard_redact_queries = dashboard_redact_queries
         self._health_cache: tuple[float, dict[str, Any]] | None = None
+        self._prefix_lock = threading.Lock()
+        self._last_msg_sigs: list[tuple[str, str, int]] = []
         self.telemetry = ProxyTelemetry()
 
         if backend is not None:
@@ -483,6 +486,40 @@ class FOKProxyState:
             self._next_id += 1
             return nid
 
+    def log_prefix_diff(self, norm_msgs: list[dict[str, Any]], scope: str) -> int:
+        """Log prefix match/divergence across long multi-turn harness sessions to diagnose KV cache misses."""
+        sigs: list[tuple[str, str, int]] = []
+        total_chars = 0
+        for m in norm_msgs:
+            raw = json.dumps(m, sort_keys=True, ensure_ascii=False)
+            total_chars += len(raw)
+            sigs.append((str(m.get("role", "")), hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10], len(raw)))
+        if len(sigs) >= 4 and total_chars >= 12000:
+            with self._prefix_lock:
+                prev = self._last_msg_sigs
+                self._last_msg_sigs = sigs
+            if prev:
+                matched = 0
+                matched_chars = 0
+                lim = min(len(prev), len(sigs))
+                while matched < lim and prev[matched] == sigs[matched]:
+                    matched_chars += sigs[matched][2]
+                    matched += 1
+                if matched < len(prev):
+                    p_item = prev[matched]
+                    c_item = sigs[matched] if matched < len(sigs) else ("<eof>", "-", 0)
+                    LOG.info(
+                        "Prefix diff [%s]: matched %d/%d msgs (~%d/%d chars) | first_diff=msg[%d] prev=(%s,%s,%dc) -> cur=(%s,%s,%dc)",
+                        scope, matched, len(sigs), matched_chars, total_chars,
+                        matched, p_item[0], p_item[1], p_item[2], c_item[0], c_item[1], c_item[2],
+                    )
+                else:
+                    LOG.info(
+                        "Prefix match [%s]: full %d/%d prior msgs matched (~%d/%d chars)",
+                        scope, matched, len(sigs), matched_chars, total_chars,
+                    )
+        return total_chars
+
     def run_write_extractor(self, write_context: str, ctx: dict[str, Any], write_meta: dict[str, Any]) -> None:
         with self.write_lock:
             t0 = time.perf_counter()
@@ -504,8 +541,9 @@ class FOKProxyState:
                     {"role": "user", "content": prompt},
                 ],
                 "reasoning_effort": "low",
-                "temperature": 0.0,
-                "max_tokens": 1536,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "max_tokens": 512,
                 "fok_prefill": PF_MM,
                 "stream": False,
             }
@@ -1100,6 +1138,7 @@ def make_handler(state: FOKProxyState):
                 default_top_p=state.default_top_p,
             )
             norm_msgs = base_payload["messages"]
+            total_prompt_chars = state.log_prefix_diff(norm_msgs, str(write_meta.get("scope", "default")))
 
             # Agentic Loop Guard: only fresh user turns (non-auxiliary) engage Read+Write FOK!
             is_user_turn = (not is_aux) and bool(norm_msgs) and (norm_msgs[-1].get("role") == "user")
@@ -1232,6 +1271,10 @@ def make_handler(state: FOKProxyState):
             # Close token-0 probe stream immediately for (1,0), (0,1), or (1,1)
             probe.close()
 
+            # Protect agentic tool-calling and deep-context (>24K chars) (0,1) write-only turns from
+            # Slot 0 CoT drift (Slot 0 was trained on <=1.2K chat dialogues to emit <memory_op> tags).
+            skip_slot0_write_only = (not did_read) and did_write and (bool(base_payload.get("tools")) or total_prompt_chars > 24000)
+
             if did_read:
                 qres = state.store.query_by_category(routed_cat or "project_state", user_text, ctx)
                 surf_ids = [m["id"] for m in qres["memories"]]
@@ -1256,12 +1299,26 @@ def make_handler(state: FOKProxyState):
             inline_buf = ""
             write_dispatched = False
             try:
-                with state.backend.open_adapter_replay(
-                    base_payload,
-                    slot=state.memory_slot_id,
-                    scale=state.memory_slot_scale,
-                    fok_prefill=fok_prefill,
-                ) as resp2:
+                if skip_slot0_write_only:
+                    LOG.info("Write-FOK (0,1) clean passthrough replay (tools=%s, chars=%d) + async extractor", bool(base_payload.get("tools")), total_prompt_chars)
+                    replay_ctx = state.backend.open_passthrough(base_payload)
+                elif did_read and total_prompt_chars > 48000:
+                    # Deep-context Read-FOK: inject grounded memories via fok_prefill without Slot 0 logit shift
+                    LOG.info("Read-FOK deep-context replay (chars=%d): fok_prefill with scale=0.0", total_prompt_chars)
+                    replay_ctx = state.backend.open_adapter_replay(
+                        base_payload,
+                        slot=state.memory_slot_id,
+                        scale=0.0,
+                        fok_prefill=fok_prefill,
+                    )
+                else:
+                    replay_ctx = state.backend.open_adapter_replay(
+                        base_payload,
+                        slot=state.memory_slot_id,
+                        scale=state.memory_slot_scale,
+                        fok_prefill=fok_prefill,
+                    )
+                with replay_ctx as resp2:
                     if want_stream:
                         if not did_write:
                             self._stream_passthrough(resp2)

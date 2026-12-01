@@ -131,8 +131,9 @@ class UnifiedFOKClient:
                     {"role": "user", "content": prompt},
                 ],
                 "reasoning_effort": self.reasoning_effort,
-                "temperature": 0.0,
-                "max_tokens": 1536,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "max_tokens": 512,
                 "fok_prefill": PF_MM,
             }
         )

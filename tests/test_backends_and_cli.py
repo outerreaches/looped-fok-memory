@@ -490,6 +490,47 @@ class TestHardenedProxyAndCLI(unittest.TestCase):
                 srv_on.server_close()
                 mock.close()
 
+    def test_agentic_write_only_skips_slot0_and_uses_non_greedy_extractor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock = MockLoomUpstream()
+            state = FOKProxyState(mock.url, "inkling-stage-e", "inkling-fok-memory", Path(td) / "ag.db")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                mock.enqueue({"deltas": [{"reasoning_content": "<|unused_200016|>"}]})
+                mock.enqueue({"deltas": [{"content": "Inspecting cartridge docs."}]})
+                mock.enqueue({"content": "[]"})
+                req = urllib.request.Request(
+                    f"{url}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "inkling-fok-memory",
+                        "messages": [{"role": "user", "content": "I'll update the notes later. Check cartridges."}],
+                        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+                        "stream": False,
+                    }).encode(),
+                    headers={"Content-Type": "application/json", "X-FOK-Scope": "repo:dsh-web"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    obj = json.loads(resp.read().decode())
+                self.assertEqual(obj["choices"][0]["message"]["content"], "Inspecting cartridge docs.")
+                state.drain_pending_writes()
+                self.assertEqual(len(mock.requests), 3)
+                # Replay skipped Slot 0 (no fok_ctrl / no Persistent memory note prefill!)
+                self.assertNotIn("fok_ctrl", mock.requests[1])
+                self.assertNotIn("fok_prefill", mock.requests[1])
+                # Background extractor used non-greedy sampling + bounded 512 max_tokens
+                ext_req = mock.requests[2]
+                self.assertGreater(ext_req["temperature"], 0.0)
+                self.assertEqual(ext_req["max_tokens"], 512)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+                mock.close()
+
 
 if __name__ == "__main__":
     unittest.main()
