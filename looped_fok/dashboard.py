@@ -932,6 +932,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
     const caps = [
       [eng.supports_native_skill_activation ? '0-REPLAY IN-PASS SKILLS' : 'SENTINEL SKILL GATE', eng.supports_native_skill_activation ? 'cyan' : 'on'],
       ['KV PREFIX CACHE', eng.supports_prefix_cache ? 'on' : ''],
+      ['AUTO-LEARN', snap.auto_learn ? 'on' : ''],
       ['MULTIMODAL PASSTHROUGH', eng.supports_multimodal ? 'on' : ''],
       ['FAIL-CLOSED SCOPE', 'on'],
     ];

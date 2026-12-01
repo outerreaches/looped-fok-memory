@@ -173,6 +173,58 @@ def normalize_loom_payload(
     return out, is_aux
 
 
+AUTO_LEARN_SYS = (
+    "You are a selective, high-precision long-term memory distiller for an AI coding assistant. "
+    "The assistant just completed a multi-step tool exploration or engineering task and presented a summary to the user. "
+    "Given the currently active memories, the user's request, and the assistant's final summary, output ONLY a valid JSON array "
+    "of memory operations (`add` or `update`) for genuinely DURABLE cross-session knowledge worth remembering in future sessions.\n"
+    "Rules:\n"
+    "- Output ONLY a JSON array — no prose, no explanation.\n"
+    "- Emit at most 4 concise, 1-sentence operations (often 0-2 is best).\n"
+    "- Store ONLY lasting facts: repository architecture/tech stack, key entry-point files/modules, ports/URLs/DB paths, "
+    "build/test/deploy commands, hard engineering/safety constraints, or concrete architectural decisions/fixes just completed.\n"
+    "- Do NOT store transient status (git status, temporary test failures, minor line numbers, generic advice, or speculative ideas).\n"
+    "- Deduplicate strictly against `Currently active memories`: if a fact is already accurately captured, DO NOT re-add it. "
+    "Use `update` with the exact existing `target_id` ONLY when an existing memory changed or gained important new concrete details.\n"
+    "- Never emit `delete` during automatic post-exploration learning.\n"
+    "- Each object MUST have keys: `op` (\"add\"|\"update\"), `target_id` (existing id for update, else null), "
+    "`category` (one of \"project_state\", \"fact_constraint\", \"user_preference\", \"schedule_event\"), "
+    "`key` (short snake_case), `value` (concise exact factual summary preserving exact versions, paths, ports, commands), "
+    "`tags` (array of 3-6 lowercase keywords).\n"
+    "- If nothing new and durable should be stored, output `[]`."
+)
+
+
+def analyze_tool_exploration(norm_msgs: list[dict[str, Any]]) -> tuple[int, str, list[str]]:
+    """Count tool results since the last user turn and extract the triggering user text + invoked tool names."""
+    if not norm_msgs or norm_msgs[-1].get("role") != "tool":
+        return 0, "", []
+    tool_count = 0
+    tool_names: list[str] = []
+    seen_tools: set[str] = set()
+    trigger_user = ""
+    for m in reversed(norm_msgs):
+        role = m.get("role")
+        if role == "user":
+            trigger_user = extract_user_text(m).strip()
+            break
+        if role == "tool":
+            tool_count += 1
+            nm = str(m.get("name") or "").strip()
+            if nm and nm not in seen_tools:
+                seen_tools.add(nm)
+                tool_names.append(nm)
+        elif role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                nm = str(fn.get("name") or "").strip()
+                if nm and nm not in seen_tools:
+                    seen_tools.add(nm)
+                    tool_names.append(nm)
+    tool_names.reverse()
+    return tool_count, trigger_user, tool_names
+
+
 def build_write_context(
     norm_msgs: list[dict[str, Any]],
     max_prev_chars: int = 3200,
@@ -381,6 +433,9 @@ class FOKProxyState:
         cors_origin: str | None = None,
         enable_dashboard: bool = False,
         dashboard_redact_queries: bool = False,
+        auto_learn: bool = True,
+        auto_learn_min_tools: int = 2,
+        auto_learn_min_chars: int = 240,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.upstream_model = upstream_model
@@ -396,6 +451,9 @@ class FOKProxyState:
         self.cors_origin = cors_origin
         self.enable_dashboard = enable_dashboard
         self.dashboard_redact_queries = dashboard_redact_queries
+        self.auto_learn = bool(auto_learn)
+        self.auto_learn_min_tools = max(1, int(auto_learn_min_tools))
+        self.auto_learn_min_chars = max(1, int(auto_learn_min_chars))
         self._health_cache: tuple[float, dict[str, Any]] | None = None
         self._prefix_lock = threading.Lock()
         self._last_msg_sigs: list[tuple[str, str, int]] = []
@@ -481,6 +539,26 @@ class FOKProxyState:
         def _worker() -> None:
             try:
                 self.run_write_extractor(write_ctx, ctx, write_meta)
+            finally:
+                self.end_pending_write()
+
+        th = threading.Thread(target=_worker, daemon=False)
+        self._write_threads = [t for t in self._write_threads if t.is_alive()] + [th]
+        th.start()
+
+    def start_background_auto_learn(
+        self,
+        trigger_user_text: str,
+        assistant_summary: str,
+        tool_count: int,
+        tool_names: list[str],
+        ctx: dict[str, Any],
+        write_meta: dict[str, Any],
+    ) -> None:
+        """Spawn a non-daemon post-exploration distillation thread; caller MUST have called begin_pending_write()."""
+        def _worker() -> None:
+            try:
+                self.run_auto_learn(trigger_user_text, assistant_summary, tool_count, tool_names, ctx, write_meta)
             finally:
                 self.end_pending_write()
 
@@ -578,6 +656,83 @@ class FOKProxyState:
                 return
             self.commit_ops(ops, ctx, write_meta, source="extractor", elapsed_ms=(time.perf_counter() - t0) * 1000)
 
+    def run_auto_learn(
+        self,
+        trigger_user_text: str,
+        assistant_summary: str,
+        tool_count: int,
+        tool_names: list[str],
+        ctx: dict[str, Any],
+        write_meta: dict[str, Any],
+    ) -> None:
+        """Distill durable cross-session memories asynchronously after a multi-step tool exploration turn."""
+        with self.write_lock:
+            t0 = time.perf_counter()
+            user_snip = trigger_user_text.strip()
+            if len(user_snip) > 1000:
+                user_snip = user_snip[:600] + "\n...[truncated]...\n" + user_snip[-400:]
+            summary_snip = assistant_summary.strip()
+            if len(summary_snip) > 3600:
+                summary_snip = summary_snip[:2400] + "\n...[truncated]...\n" + summary_snip[-1200:]
+            query_blob = f"{user_snip}\n{summary_snip}"
+            if hasattr(self.store, "query_for_write"):
+                active_dump = self.store.query_for_write(query_blob, ctx, top_k=self.write_top_k)
+            else:
+                active_dump = self.store.dump_all_active(ctx)
+            tools_str = ", ".join(tool_names[:10]) if tool_names else f"{tool_count} tool calls"
+            prompt = (
+                f"Currently active memories:\n{json.dumps(active_dump, indent=2)}\n\n"
+                f"User request:\n{user_snip or '(implicit continuation)'}\n\n"
+                f"Tools used ({tool_count} step(s)): {tools_str}\n\n"
+                f"Assistant final summary:\n{summary_snip}\n\n"
+                "Rules: emit at most 4 concise, 1-sentence `add`/`update` operations ONLY for new durable project/architecture/tooling "
+                "facts not already covered by currently active memories; output STRICT valid JSON using double quotes (use backticks "
+                "inside text values instead of quotes). Output ONLY the JSON array (or `[]` if nothing new and durable):"
+            )
+            payload = {
+                "model": self.upstream_model,
+                "messages": [
+                    {"role": "system", "content": AUTO_LEARN_SYS},
+                    {"role": "user", "content": prompt},
+                ],
+                "reasoning_effort": "none",
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "max_tokens": 1280,
+                "stream": False,
+            }
+            try:
+                obj = self.backend.run_completion(payload)
+                ch0 = (obj.get("choices") or [{}])[0]
+                msg0 = ch0.get("message") or {}
+                raw = msg0.get("content") or ""
+                rc = msg0.get("reasoning_content") or ""
+                finish_reason = ch0.get("finish_reason")
+                ops = parse_ops_resilient(raw)
+                if finish_reason == "length" or (not ops and (raw.strip() not in ("", "[]") or (not raw.strip() and rc))):
+                    LOG.warning(
+                        "Auto-learn diag: ops=%d finish=%s reasoning_chars=%d content_chars=%d preview=%r",
+                        len(ops), finish_reason, len(rc), len(raw), raw[:300],
+                    )
+            except Exception as e:
+                LOG.warning("Auto-learn failed: %s", e)
+                self.telemetry.record_write_event({
+                    "ts": round(time.time(), 2),
+                    "source": "auto_explore",
+                    "error": str(e)[:200],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "scope": write_meta.get("scope", "default"),
+                })
+                return
+            self.commit_ops(
+                ops,
+                ctx,
+                write_meta,
+                source="auto_explore",
+                elapsed_ms=(time.perf_counter() - t0) * 1000,
+                allow_delete=False,
+            )
+
     def commit_ops(
         self,
         ops: list[dict[str, Any]],
@@ -585,6 +740,7 @@ class FOKProxyState:
         write_meta: dict[str, Any],
         source: str = "inline",
         elapsed_ms: float = 0.0,
+        allow_delete: bool = True,
     ) -> list[str]:
         """Commit parsed memory operations as one atomic batch (caller holds `write_lock`)."""
         applied: list[str] = []
@@ -618,7 +774,7 @@ class FOKProxyState:
                     active_ids.discard(tid)
                     active_ids.add(nid)
                     applied.append(f"upd:{tid}->{nid}({key})")
-                elif kind == "delete" and tid in active_ids:
+                elif kind == "delete" and allow_delete and tid in active_ids:
                     self.store.delete(tid)
                     active_ids.discard(tid)
                     applied.append(f"del:{tid}")
@@ -758,6 +914,7 @@ def make_handler(state: FOKProxyState):
                     "backend": type(state.store).__name__,
                     "engine_backend": caps.name,
                     "enable_skills": state.enable_skills,
+                    "auto_learn": state.auto_learn,
                     "mounted_skills": state.manifest.skill_names(),
                     "active_memories": n_act,
                     "pending_writes": state._pending_writes,
@@ -821,6 +978,7 @@ def make_handler(state: FOKProxyState):
                     "store_backend": type(state.store).__name__,
                     "store_path": "" if state.api_key else str(state.store_path),
                     "enable_skills": state.enable_skills,
+                    "auto_learn": state.auto_learn,
                     "pending_writes": state._pending_writes,
                     "upstream": up,
                     "engine": {
@@ -1006,7 +1164,12 @@ def make_handler(state: FOKProxyState):
                 return
             self._send_json(404, {"error": "not_found"})
 
-        def _stream_passthrough(self, upstream_resp, prebuffered: list[bytes] | None = None) -> None:
+        def _stream_passthrough(
+            self,
+            upstream_resp,
+            prebuffered: list[bytes] | None = None,
+            observer: dict[str, Any] | None = None,
+        ) -> None:
             self.send_response(200)
             self._send_cors_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1021,6 +1184,25 @@ def make_handler(state: FOKProxyState):
                 for line in upstream_resp:
                     self.wfile.write(line)
                     self.wfile.flush()
+                    if observer is not None:
+                        s = line.decode("utf-8", "ignore").strip()
+                        if s.startswith("data:") and s[5:].strip() != "[DONE]":
+                            try:
+                                obj = json.loads(s[5:].strip())
+                                ch = (obj.get("choices") or [None])[0]
+                                if ch:
+                                    if ch.get("finish_reason"):
+                                        observer["finish_reason"] = ch["finish_reason"]
+                                    d = ch.get("delta") or {}
+                                    if d.get("tool_calls"):
+                                        observer["saw_tool_calls"] = True
+                                    txt = d.get("content")
+                                    if txt and len(observer["content"]) < 8000:
+                                        observer["content"] += txt
+                            except Exception:
+                                pass
+                if observer is not None:
+                    observer["completed"] = True
             except (BrokenPipeError, ConnectionResetError, OSError):
                 state.telemetry.record_error("disconnect")
             finally:
@@ -1162,12 +1344,25 @@ def make_handler(state: FOKProxyState):
                 reason = "aux" if is_aux else str(norm_msgs[-1].get("role") if norm_msgs else "empty")
                 state.telemetry.record_passthrough(reason=reason, scope=str(write_meta.get("scope", "default")))
                 LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
+                tool_count, trigger_user_text, tool_names = (
+                    analyze_tool_exploration(norm_msgs) if (state.auto_learn and not is_aux) else (0, "", [])
+                )
+                observe_auto = bool(state.auto_learn and not is_aux and tool_count >= state.auto_learn_min_tools)
+                obs: dict[str, Any] = {"content": "", "saw_tool_calls": False, "finish_reason": None, "completed": False}
                 try:
                     with state.backend.open_passthrough(base_payload, ephemeral=is_aux) as resp:
                         if want_stream:
-                            self._stream_passthrough(resp)
+                            self._stream_passthrough(resp, observer=obs if observe_auto else None)
                         else:
-                            self._send_json(200, self._collect_non_stream(resp))
+                            collected = self._collect_non_stream(resp)
+                            self._send_json(200, collected)
+                            if observe_auto:
+                                ch0 = (collected.get("choices") or [{}])[0]
+                                msg0 = ch0.get("message") or {}
+                                obs["content"] = str(msg0.get("content") or "")
+                                obs["saw_tool_calls"] = bool(msg0.get("tool_calls"))
+                                obs["finish_reason"] = ch0.get("finish_reason")
+                                obs["completed"] = True
                 except UpstreamHTTPError as e:
                     state.telemetry.record_error("upstream")
                     LOG.error("Upstream passthrough %d: %s", e.status_code, e.body[:400])
@@ -1176,6 +1371,27 @@ def make_handler(state: FOKProxyState):
                     state.telemetry.record_error("upstream")
                     LOG.error("Upstream passthrough error: %s", e)
                     self._send_json(502, {"error": str(e)})
+                else:
+                    if (
+                        observe_auto
+                        and obs["completed"]
+                        and not obs["saw_tool_calls"]
+                        and obs["finish_reason"] in (None, "stop")
+                        and len(obs["content"].strip()) >= state.auto_learn_min_chars
+                    ):
+                        LOG.info(
+                            "Auto-learn [auto_explore] queued after %d tool step(s) (%d chars summary)",
+                            tool_count, len(obs["content"].strip()),
+                        )
+                        state.begin_pending_write()
+                        state.start_background_auto_learn(
+                            trigger_user_text,
+                            obs["content"],
+                            tool_count,
+                            tool_names,
+                            ctx,
+                            write_meta,
+                        )
                 return
 
             # Previous-write -> next-read ordering barrier
@@ -1476,6 +1692,14 @@ def build_proxy_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Ar
     ap.add_argument("--default-temperature", type=float, default=None, help="Fallback temperature when client omits it")
     ap.add_argument("--default-top-p", type=float, default=None, help="Fallback top_p when client omits it")
     ap.add_argument("--enable-skills", action="store_true", help="Enable Multi-Slot Skill Dispatch")
+    ap.add_argument(
+        "--auto-learn",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Automatically distill durable memories after multi-step tool exploration turns (default: enabled)",
+    )
+    ap.add_argument("--auto-learn-min-tools", type=int, default=2, help="Min tool results since last user turn for auto-learn (default: 2)")
+    ap.add_argument("--auto-learn-min-chars", type=int, default=240, help="Min assistant summary length in chars for auto-learn (default: 240)")
     ap.add_argument("--reader", choices=["mlp", "lin"], default="mlp")
     ap.add_argument("--api-key", default=None, help="Optional Bearer API key (or set LOOPED_FOK_API_KEY)")
     ap.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header")
@@ -1544,6 +1768,8 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
         )
 
     api_key = _opt("api_key", None) or os.environ.get("LOOPED_FOK_API_KEY") or None
+    auto_learn_arg = getattr(args, "auto_learn", None)
+    auto_learn = bool(auto_learn_arg) if auto_learn_arg is not None else bool(cfg.get("auto_learn", True))
     state = FOKProxyState(
         upstream,
         model,
@@ -1562,6 +1788,9 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
         cors_origin=_opt("cors_origin", None),
         enable_dashboard=bool(getattr(args, "dashboard", False) or cfg.get("dashboard", False)),
         dashboard_redact_queries=bool(getattr(args, "dashboard_redact", False) or cfg.get("dashboard_redact", False)),
+        auto_learn=auto_learn,
+        auto_learn_min_tools=int(_opt("auto_learn_min_tools", 2)),
+        auto_learn_min_chars=int(_opt("auto_learn_min_chars", 240)),
     )
 
     host = str(_opt("host", "127.0.0.1"))
@@ -1577,9 +1806,10 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
         signal.signal(signal.SIGTERM, _graceful_stop)
 
     LOG.info(
-        "Looped FOK proxy listening on http://%s:%d -> %s [%s] (model=%s, store=%s, active=%d, skills=%s, dashboard=%s)",
+        "Looped FOK proxy listening on http://%s:%d -> %s [%s] (model=%s, store=%s, active=%d, skills=%s, auto_learn=%s, dashboard=%s)",
         host, port, upstream, backend.capabilities().name, model, state.store_path,
         len(state.store.all_active_unfiltered()), state.manifest.skill_names() if state.enable_skills else "off",
+        "on" if state.auto_learn else "off",
         f"http://{host}:{port}/dashboard" if state.enable_dashboard else "off",
     )
     try:

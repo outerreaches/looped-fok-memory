@@ -665,6 +665,100 @@ class TestHardenedProxyAndCLI(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_auto_learn_post_exploration_streaming_guard_and_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock = MockLoomUpstream()
+            state = FOKProxyState(
+                mock.url, "inkling-stage-e", "inkling-fok-memory", Path(td) / "al.db",
+                auto_learn=True, auto_learn_min_tools=2, auto_learn_min_chars=120,
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # Seed an existing memory to confirm auto_explore NEVER deletes existing memories
+                req_seed = urllib.request.Request(
+                    f"{url}/fok/memories",
+                    data=json.dumps({"category": "user_preference", "key": "editor_pref", "value": "Prefer Neovim."}).encode(),
+                    headers={"Content-Type": "application/json", "X-FOK-Scope": "repo:demo"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_seed, timeout=5) as rseed:
+                    seed_id = json.loads(rseed.read().decode())["created"]["id"]
+
+                # 1. Intermediate tool turn (emits tool_calls) -> must NOT trigger auto-learn
+                mock.enqueue({"deltas": [{"tool_calls": [{"index": 0, "id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}"}}]}]})
+                msgs_mid = [
+                    {"role": "user", "content": "Explore this repo"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}]},
+                    {"role": "tool", "name": "list_dir", "tool_call_id": "c1", "content": "Cargo.toml\nsrc/"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                    {"role": "tool", "name": "read_file", "tool_call_id": "c2", "content": "[package] name='demo'"},
+                ]
+                req1 = urllib.request.Request(
+                    f"{url}/v1/chat/completions",
+                    data=json.dumps({"model": "inkling-fok-memory", "messages": msgs_mid, "stream": True}).encode(),
+                    headers={"Content-Type": "application/json", "X-FOK-Scope": "repo:demo"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req1, timeout=5) as r1:
+                    r1.read()
+                state.drain_pending_writes()
+                self.assertEqual(len(mock.requests), 1)
+
+                # 2. Final exploration summary (streaming, >=2 tools, >=120 chars, no tool_calls) -> triggers auto_explore!
+                # Even if extractor tries to emit a `delete`, allow_delete=False must block it while committing `add`!
+                long_summary = (
+                    "I explored the `demo` repository. It uses a Rust/Axum API server in `crates/demo-api` listening on port 4040 "
+                    "with a SQLite store at `~/.local/share/demo/state.db`. Run `cargo test --workspace` to execute the test suite."
+                )
+                mock.enqueue({"deltas": [{"content": long_summary[:80]}, {"content": long_summary[80:]}]})
+                mock.enqueue({"content": json.dumps([
+                    {"op": "add", "target_id": None, "category": "project_state", "key": "demo_api_stack", "value": "Rust/Axum API server in `crates/demo-api` on port 4040 with SQLite at `~/.local/share/demo/state.db`.", "tags": ["demo", "rust", "axum", "sqlite"]},
+                    {"op": "delete", "target_id": seed_id, "category": "user_preference", "key": "editor_pref", "value": "", "tags": []},
+                ])})
+                req2 = urllib.request.Request(
+                    f"{url}/v1/chat/completions",
+                    data=json.dumps({"model": "inkling-fok-memory", "messages": msgs_mid, "stream": True}).encode(),
+                    headers={"Content-Type": "application/json", "X-FOK-Scope": "repo:demo"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=5) as r2:
+                    raw_sse = r2.read().decode("utf-8")
+                self.assertIn("Rust/Axum API server", raw_sse)
+                self.assertIn("port 4040", raw_sse)
+                state.drain_pending_writes()
+                self.assertEqual(len(mock.requests), 3)
+                # Confirm auto_learn memory saved AND seeded memory NOT deleted!
+                with urllib.request.urlopen(urllib.request.Request(f"{url}/fok/memories?scope=repo:demo"), timeout=5) as rm:
+                    mems = json.loads(rm.read().decode())["memories"]
+                keys = {m["key"] for m in mems}
+                self.assertIn("demo_api_stack", keys)
+                self.assertIn("editor_pref", keys)
+                with urllib.request.urlopen(f"{url}/fok/stats", timeout=5) as rs:
+                    writes = json.loads(rs.read().decode())["telemetry"]["recent_writes"]
+                self.assertEqual(writes[-1]["source"], "auto_explore")
+
+                # 3. Disabling auto_learn (--no-auto-learn) prevents background extraction
+                state.auto_learn = False
+                mock.enqueue({"deltas": [{"content": long_summary}]})
+                req3 = urllib.request.Request(
+                    f"{url}/v1/chat/completions",
+                    data=json.dumps({"model": "inkling-fok-memory", "messages": msgs_mid, "stream": False}).encode(),
+                    headers={"Content-Type": "application/json", "X-FOK-Scope": "repo:demo"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req3, timeout=5) as r3:
+                    r3.read()
+                state.drain_pending_writes()
+                self.assertEqual(len(mock.requests), 4)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+                mock.close()
+
 
 if __name__ == "__main__":
     unittest.main()
