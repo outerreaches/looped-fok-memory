@@ -1,8 +1,8 @@
 # Looped FOK Memory
 
-**Unified Single-Pass On-GPU Read+Write Feeling-of-Knowing (FOK) Memory for Looped Transformers**
+**Unified Single-Pass On-GPU Read+Write Feeling-of-Knowing (FOK) Memory & Capability Cartridges for Looped Transformers**
 
-> Client, memory sidecar, pluggable policy layer, and OpenAI-compatible proxy for a Loom 0.3.0 **Inkling 2 Mini** (`inkling2_loop`) server running zero-text-token on-GPU Read+Write FOK gating and a `14.15 MB` FOK-gated Post-Coda SwiGLU adapter.
+> Cross-platform memory sidecar (`SQLite WAL + FTS5`), pluggable policy layer, OpenAI-compatible proxy (`looped-fok`), optional live observatory dashboard, and pluggable inference backends (**Loom 0.3.0 ROCm** and **Native Apple Silicon MLX**) for **Inkling 2 Mini** (`inkling2_loop`) running zero-text-token on-GPU Read+Write FOK gating and Post-Coda SwiGLU capability cartridges.
 >
 > **New here?** Start with the high-level narrative writeup: **[Teaching Small Local Models to Know What They Know (`docs/overview.md`)](docs/overview.md)**.
 
@@ -13,19 +13,39 @@
 ## Scope & Architecture
 
 > [!IMPORTANT]
-> **Client/Proxy + Separately Deployed Loom Server:** This repository provides the standalone Python memory store (`GeneralMemoryStore`), policy layer (`PolicyFilter` / `ScopePolicyFilter`), direct client (`UnifiedFOKClient`), and OpenAI-compatible streaming proxy (`looped_fok.proxy`). Running the on-GPU FOK kernels requires a separately deployed Loom 0.3.0 `inkling-stage-e` server with the `19.95 MB` GGUF sidecars (`fok_bank_coding.gguf` + `fok_coda_adapter.gguf`); see [`server/README.md`](server/README.md) for pinned versions, SHA-256 checksums, and deployment commands.
+> **Two Production Backends, One Exact Sidecar ABI:**
+> - **Linux / AMD ROCm (`--backend loom`):** Connects to a separately deployed **Loom 0.3.0** server (`loom-serve`) hosting `Inkling-2-Mini-UD-Q4_K_XL.gguf` + the `19.95 MB` FOK sidecars (or `113 MB` 4-slot bank).
+> - **Apple Silicon macOS (`--backend mlx`):** Runs **single-process** directly in MLX (`mlx-community/Inkling-2-Mini-4bit`, `17.43 GB` active Metal memory on M4 Pro 48 GB) loading the **exact same `.gguf` sidecars with zero weight conversion** and **zero-replay in-pass skill activation**.
+>
+> See [`server/README.md`](server/README.md) for pinned versions, SHA-256 checksums, and setup commands for both platforms.
 
 **How Looped FOK works:**
 1. **Orthogonal Pass-0 Metacognition:** Inside Inkling 2 Mini's Pass-0 bank `[l_out-11; l_out-17]`, linear probes for *"I need to look up a memory"* (`Read-FOK`, `probe_w[0]`) and *"The user stated a durable fact worth remembering"* (`Write-FOK`, `probe_w[1]`) are nearly orthogonal (**`cos = -0.0124`**).
-2. **Prefill-Only Cross-Pass Steering (`+0.35 · v_oracle`):** When Pass-0 Read-FOK fires, prefill-only bank steering reverses Coda collapse so an on-GPU 64-unit SiLU System-2 Coda Reader can verify whether retrieval is genuinely needed (**`91.7%` forced-FP rejection**).
+2. **Prefill-Only Cross-Pass Steering (`+0.35 · v_oracle`):** When Pass-0 Read-FOK fires, `span_last`-only (`scope=6`, KV prefix-cache invariant) steering reverses Coda collapse so an on-GPU 64-unit SiLU System-2 Coda Reader can verify whether retrieval is genuinely needed (**`91.7%` forced-FP rejection**).
 3. **11-Token Native Quadrant Protocol (`200011..200021`):** One single prefill pass on one model signals all four `(Read, Write)` quadrants with **zero extra Write-FOK model pass** (`0` text scent tokens):
    - `(0, 0)` **Untouched** → no replay, **`100%` silent bit-exact** to base Inkling 2 Mini.
    - `(1, 0)` **`200011..200015`** → Category-routed memory dereference (`0` write extractor calls).
    - `(0, 1)` **`200016`** → Memory-active replay + background `add` commit (works even when the store is empty via Write-Only `gate_mode = 7`).
    - `(1, 1)` **`200017..200021`** → Category-routed dereference + background `update`/`delete` commit in one signal token.
-4. **FOK-Gated Post-Coda SwiGLU Adapter (`14.15 MB` GGUF, `magic = 0x7`):** Applied on-GPU to `result_norm` right before `lm_head` **only on Memory-Active replays** (`Val CE: 2.9453 → 0.8313`, `Teacher Top-1: 81.34% → 91.60%`, `Val KL = 0.3523`, `||Δh||/||h|| = 4.33%`). Produces natural, disclaimer-free write/update/read responses while keeping `(0, 0)` turns `100%` silent bit-exact.
-5. **OpenAI-Compatible Proxy (`looped_fok.proxy`) + Production SQLite+FTS5 Backend (`SQLiteMemoryStore`):** Tested end-to-end with **`dsh` (DeepSeek Harness)** (`examples/fok-dsh.patch.yml`); supports automatic `role == "tool"` passthrough, WAL-mode SQLite + FTS5 BM25 bounded top-k retrieval (`0.94 ms` read top-8 / `0.72 ms` write top-12 across `10,000` active memories), ACID batch commits, and an explicit pending-write ordering barrier so an immediate follow-up recall always sees the prior turn's committed write.
-6. **Stage H — Multi-Slot FOK-Gated Capability Cartridges (`--enable-skills`, `v0.3.0`):** Extends the same Post-Coda SwiGLU bank to **4 on-GPU slots** (`Slot 0 = Memory`, `Slots 1–3 = Domain Skills`, `h=1024`, `28.3 MB` each) routed directly on GPU by **Pass-0 linear skill probes** (`[l_out-11; l_out-17]`, sentinel tokens `200025..200027`, zero regex). General turns remain `100%` silent bit-exact; triggered skill turns replay against the warm KV prefix cache (`~42–46 ms` open) with `0` extra prompt tokens and full tool-calling compatibility. See [`docs/capability_cartridges.md`](docs/capability_cartridges.md) and [`server/README.md`](server/README.md).
+4. **FOK-Gated Post-Coda SwiGLU Adapter (`14.15 MB` GGUF, `magic = 0x7`):** Applied on-GPU to `result_norm` right before `lm_head` **only on Memory-Active replays** (`Val CE: 2.9453 → 0.8313`, `Teacher Top-1: 81.34% → 91.60%`, `Val KL = 0.3523`, `||Δh||/||h|| = 4.33%`). On deep-context or tool-calling `(0, 1)` turns, the proxy injects the persistent-memory note at `scale=0.0` so the model stays aware of automatic background saving with zero Slot-0 CoT drift.
+5. **Production Proxy, GDN+KV Prefix Preservation & Automatic Post-Exploration Learning (`v0.4.0`):**
+   - **SQLite WAL + FTS5 BM25 (`SQLiteMemoryStore`):** `0.8–1.0 ms` bounded top-k retrieval across `10,000` active memories, ACID batch commits, version lineage (`GET /fok/memories/{id}/history`), portable JSONL export/import, and a pending-write ordering barrier.
+   - **Loom Named Checkpoint Rewind:** Automatically pins Inkling 2 Mini's hybrid GDN recurrent + KV state before each multi-turn probe (`POST /v1/checkpoints/{name}`, `0.3 ms`) and rewinds via `X-Loom-Checkpoint` on replay — preserving **`99%+` KV+GDN cache hits** even across `100K+`-token coding sessions (with automatic `409` retry and `400` history-mismatch fallback).
+   - **Automatic Post-Exploration Memory (`--auto-learn`, enabled by default):** When an agentic tool-calling loop finishes (`>= 2` tool results, `>= 240`-char summary, no further `tool_calls`), distills up to 4 durable cross-session facts asynchronously (`source: "auto_explore"`, `allow_delete=False`, strictly deduplicated against active memories). Opt out anytime with `--no-auto-learn`.
+   - **Multimodal & Chunked HTTP/1.1 Support:** Preserves OpenAI `image_url` content parts verbatim and handles both `Content-Length` and `Transfer-Encoding: chunked` requests.
+6. **Stage H — Multi-Slot FOK-Gated Capability Cartridges (`--enable-skills`):** Extends the same Post-Coda SwiGLU bank to **4 on-GPU slots** (`Slot 0 = Memory`, `Slots 1–3 = Domain Skills`, `h=1024`, `28.3 MB` each) routed directly on GPU by **Pass-0 linear skill probes** (`[l_out-11; l_out-17]`, sentinel tokens `200025..200027`, zero regex; **zero-replay in-pass** on MLX). See [`docs/capability_cartridges.md`](docs/capability_cartridges.md) and [`server/README.md`](server/README.md).
+
+---
+
+## Live Observatory Dashboard (`--dashboard`)
+
+Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when disabled) to launch a zero-dependency, airgap-safe live console at `/dashboard` (`--dashboard-redact` masks query previews):
+
+![Looped FOK Live Observatory Dashboard](docs/assets/dashboard_preview.png)
+
+- **3D Serpentine Inference Flow:** Live schematic of Inkling 2 Mini's 24 physical layers unrolled into 48 visits (`Pass 0 [h11; h17] → Pass 1 → Pass 2 → Coda MLP64 → Slots 0..3 → lm_head`), driven by real turn signals.
+- **Cartridge Bay & Quadrant Harmonics:** Real-time per-slot hit counters (`MEMORY / RUST / THREEJS / Z3`), `(0,0)/(1,0)/(0,1)/(1,1)` distribution, probe latency, and `[extractor]` / `[auto_explore]` write commit log.
+- **Memory Bank & Version Lineage:** Filter by scope, category, or search text, inspect full version history per memory, and optionally unlock CRUD (`OPS LOCKED` read-only by default).
 
 ---
 
@@ -54,11 +74,13 @@
 | **Silent Bit-Identity** (7 ephemeral/negative turns vs `base`) | **`7/7` (`100%`)** |
 | **Multi-Repo Isolation** (`ScopePolicyFilter`: `other-repo` vs `sentinel-telemetry`) | **`2/2` (`100%`)** |
 
-### 3. Production Scale & Cross-Session `dsh` Reasoning (`v0.2.0`, `SQLiteMemoryStore`)
-- **10,000-Memory Scale Benchmark (`tests/test_sqlite_scale.py`):** `10,003` active memories across 10 repos — **`1.03 ms`** bounded `read_top8` (`n_surfaced <= 8`) and **`0.73 ms`** bounded `write_top12` via stdlib SQLite WAL + FTS5 BM25.
-- **6-Session Cross-Process `dsh headless` Reasoning (`meridian-ingest`):** Across 6 independent `dsh` invocations (zero shared harness history), the model learned runtime/security/schedule constraints (`S1`), stayed silent on an ephemeral security Q&A (`S2`), caught all 3 hidden violations in a teammate's PR (`GPLv3` crate, `/tmp` write on read-only rootfs, logging `X-API-Key`, `S3`), synthesized 4 separate constraints to reject a `400 MB` in-RAM GeoIP load + Friday freeze deploy (`S4`), atomically updated RAM (`256 MiB → 1 GiB`) and tombstoned the freeze (`S5`), and re-reasoned with the updated `~600 MB` headroom and zero stale ghosting (`S6`).
+### 3. Production Scale, Long-Context KV+GDN Preservation & Cross-Session `dsh` Reasoning
 
-### 4. Stage H — FOK-Gated Capability Cartridges (`v0.3.0`, `h=1024`, `28.3 MB` / slot)
+- **10,000-Memory Scale Benchmark (`tests/test_sqlite_scale.py`):** `10,003` active memories across 10 repos — **`~0.8 ms`** bounded `read_top8` (`n_surfaced <= 8`) and **`~0.7 ms`** bounded `write_top12` via stdlib SQLite WAL + FTS5 BM25.
+- **Loom Named Checkpoint Rewind (14K-token live benchmark, `v0.4.0`):** Preserved **`14,119 / 14,138` (`99.87%`)** cached tokens on Write-FOK `(0, 1)` replays and **`14,112 / 14,258` (`98.98%`)** on Read-FOK `(1, 0)` replays (`~180 ms` probe + `~180 ms` rewind) vs. rewinding to `8,192` tokens without checkpointing; confirmed live on `68K+`-char `dsh-web` sessions (`261 ms` probe + `217 ms` rewind).
+- **6-Session Cross-Process `dsh headless` Reasoning (`meridian-ingest`):** Across 6 independent `dsh` invocations (zero shared harness history), learned runtime/security/schedule constraints (`S1`), stayed silent on ephemeral Q&A (`S2`), caught all 3 hidden violations in a teammate's PR (`S3`), synthesized 4 constraints (`S4`), atomically updated RAM (`256 MiB → 1 GiB`) and tombstoned the freeze (`S5`), and re-reasoned with zero stale ghosting (`S6`).
+
+### 4. Stage H — FOK-Gated Capability Cartridges (`h=1024`, `28.3 MB` / slot)
 
 | Domain | Training Data | Held-Out Result (Oracle-Graded) | Pass-0 Router (Multi-Turn + Hard-Neg CV AUC) | Artifact |
 | :--- | :--- | :--- | :---: | :--- |
@@ -67,18 +89,25 @@
 | **Z3 SMT (`Slot 3`)** | 38 `PASS_ALL` Kimi K3.1 Pro (`11.8K` tok) | `n=25`: **`verify_pass@1`: `60% → 80%` (`+20 pp`, 62.5% gap closed)** | `0.99997` (`0/405` FP) | *(reproducible via guide)* |
 | **Compiled RAG Boundary (`KestrelMesh v3.4`)** | 87 synthetic SDK QA pairs (`4.8K` tok) | **Clean negative:** Post-Coda `1/30 (3.3%)` vs. Top-2 BM25 RAG `21/30 (70.0%)` — confirms Post-Coda is for **skills**, while Pass-0 FOK (`1.0000` AUC) + KV payload is for **facts** | `1.0000` | See [`docs/capability_cartridges.md`](docs/capability_cartridges.md) |
 
+### 5. Cross-Platform Backend Parity (`v0.4.0`: AMD ROCm Loom vs. Apple Silicon MLX)
+
+| Backend & Hardware | Base Model Quant | Sidecars Used | `looped-fok parity --enable-skills` | Skill Dispatch Path | Prefix Reuse |
+| :--- | :--- | :--- | :---: | :--- | :--- |
+| **Loom 0.3.0** (`AMD Radeon 8060S / gfx1151`) | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | `fok_bank_coding.gguf` + 4-slot bank | **`7/7 PASS`** | Sentinel token + checkpoint rewind (`~180 ms`) | `99%+` via `X-Loom-Checkpoint` |
+| **Native MLX** (`MacBook M4 Pro 48 GB`, `17.43 GB` Metal) | `mlx-community/Inkling-2-Mini-4bit` | **Exact same `.gguf` sidecars (0 conversion)** | **`7/7 PASS`** (`8/8` zero-shot probe transfer) | **In-pass `0 ms` replay** (`Slot 1..3` activated before `lm_head`) | `0.09 ms` O(1) KV+Conv snapshot (`24,375×` vs cold prefill) |
+
 ### Known Limitations & Scaling Scope
-- **Storage scaling (`SQLiteMemoryStore` vs `GeneralMemoryStore`):** Use `SQLiteMemoryStore` (`--store memories.db`, default in `v0.2.0`) for production scale — stdlib SQLite WAL + FTS5 BM25 delivers **`O(log N)` incremental ACID writes** and **bounded `O(k)` top-k retrieval** (`0.94 ms` read top-8, `0.72 ms` write top-12 at `10,000` active memories in `tests/test_sqlite_scale.py`, auto-migrating legacy `memories.json`). The lightweight in-memory `GeneralMemoryStore` (`.json`) remains available for small-store prototyping.
-- **Long harness system-prompt Read-FOK sensitivity:** Under `dsh`'s ~3.5K-token agent system prompt, a synthetic project named `zephyr-mesh` collided with the real-world Zephyr RTOS so Read-FOK stayed conservative (future improvement: include `dsh`-length system prompts in Read-FOK training).
-- **Direct client vs proxy extraction:** `looped_fok.proxy` runs background extraction with a pending-write ordering barrier; direct `UnifiedFOKClient.chat_turn()` runs extraction synchronously.
-- **Harness coverage:** End-to-end live integration has been verified with **`dsh`** (both `dsh headless` and `dsh web`); other OpenAI-compatible harnesses follow the same standard API but are untested.
+- **Storage scaling:** Use `SQLiteMemoryStore` (`--store memories.db`, default) for production scale (`<1 ms` bounded top-k retrieval at `10,000` active memories; auto-migrates legacy `memories.json`).
+- **Loom GDN checkpoint capacity:** For `99%+` KV+GDN cache reuse across FOK replays on long sessions with `--backend loom`, configure `"checkpoint_capacity": 4` and `"prefix_cache_capacity": 6` in your Loom deployment JSON (see [`server/README.md`](server/README.md)). If `checkpoint_capacity` is `0`, `LoomBackend` auto-disables checkpointing gracefully.
+- **Direct client vs proxy extraction:** `looped-fok serve` (`looped_fok.proxy`) runs background Write-FOK and post-exploration auto-learn with a pending-write ordering barrier; direct `UnifiedFOKClient.chat_turn()` runs Write-FOK extraction synchronously.
+- **Harness coverage:** End-to-end live integration has been verified with **`dsh`** (both `dsh headless` and `dsh web`) and OpenAI tool-calling JSON streams on both Loom and MLX; other OpenAI-compatible harnesses follow the same standard API.
 
 ---
 
 ## Security & Trust Model
 
 > [!WARNING]
-> **Trusted Localhost Default (Optional Bearer Auth):** `looped-fok serve` (`looped_fok.proxy`) defaults to **single-user, trusted-local-caller** mode bound to `127.0.0.1`. Callers supply `X-FOK-Scope` / `X-FOK-Tenant` headers to isolate workspaces; `ScopePolicyFilter` is **fail-closed** when `context` is absent (returning `[]`). When exposing the proxy on a LAN or browser tool, set `--api-key` (or `LOOPED_FOK_API_KEY`) and `--cors-origin` (or place an authenticated TLS reverse proxy in front).
+> **Trusted Localhost Default (Optional Bearer Auth):** `looped-fok serve` defaults to **single-user, trusted-local-caller** mode bound to `127.0.0.1`. Callers supply `X-FOK-Scope` / `X-FOK-Tenant` headers to isolate workspaces; `ScopePolicyFilter` is **fail-closed** when `context` is absent (returning `[]`). When exposing the proxy or `--dashboard` on a LAN, set `--api-key` (or `LOOPED_FOK_API_KEY`) and `--cors-origin` (or place an authenticated TLS reverse proxy in front). The dashboard defaults to read-only (`OPS LOCKED`) until explicitly unlocked in the UI.
 
 ---
 
@@ -86,10 +115,10 @@
 
 ```bash
 pip install -e ".[dev]"
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # 25/25 unit & integration tests
 ```
 
-### Run the OpenAI-Compatible Memory Proxy (`looped-fok` CLI)
+### Option A — Linux / AMD ROCm (`--backend loom`)
 
 ```bash
 looped-fok serve \
@@ -101,11 +130,26 @@ looped-fok serve \
   --store ~/.local/share/looped-fok/memories.db \
   --top-k 8 --write-top-k 12 \
   --default-temperature 1.0 --default-top-p 1.0 \
-  --enable-skills \  # optional: Stage H on-GPU Pass-0 skill routing (Slots 1-3)
-  --dashboard        # optional: NERV-styled live observatory UI at http://127.0.0.1:8190/dashboard
+  --dashboard          # optional: live observatory UI at http://127.0.0.1:8190/dashboard
+  # --enable-skills    # optional: Stage H on-GPU Pass-0 skill routing (Slots 1-3)
+  # --no-auto-learn    # optional: disable automatic post-exploration memory distillation
 ```
 
-*(Or pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 activation checks, and `--dashboard-redact` to hide query previews in the UI.)*
+### Option B — Apple Silicon macOS (`--backend mlx`, Single-Process)
+
+```bash
+looped-fok serve \
+  --backend mlx \
+  --host 127.0.0.1 --port 8190 \
+  --model mlx-community/Inkling-2-Mini-4bit \
+  --fok-bank ./fok-sidecars/fok_bank_coding.gguf \
+  --fok-adapter ./fok-sidecars/fok_coda_adapter.gguf \
+  --public-model inkling-fok-memory \
+  --default-temperature 1.0 --default-top-p 1.0 \
+  --dashboard
+```
+
+*(Pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 checks, and `--dashboard-redact` to hide query previews in the observatory UI.)*
 
 ### CLI Diagnostics, Memory Management & Cross-Backend Parity
 
@@ -113,7 +157,10 @@ looped-fok serve \
 looped-fok doctor --url http://127.0.0.1:8190
 looped-fok parity --url http://127.0.0.1:8190 --enable-skills
 looped-fok mem list --store ~/.local/share/looped-fok/memories.db
+looped-fok mem search "podman" --store ~/.local/share/looped-fok/memories.db
+looped-fok mem history m_01 --store ~/.local/share/looped-fok/memories.db
 looped-fok mem export ./backup.jsonl --store ~/.local/share/looped-fok/memories.db
+looped-fok bank verify deploy/bank_4slot.example.json
 ```
 
 Use `X-Fok-Skill: rust|threejs|z3|off` on any request to force or bypass a capability slot. Service templates for Linux (`systemd`), macOS (`launchd`), and Windows (`PowerShell`) live in [`deploy/`](deploy/). See [`examples/quickstart_coding_agent.py`](examples/quickstart_coding_agent.py), [`examples/custom_policy_filter.py`](examples/custom_policy_filter.py), [`docs/architecture.md`](docs/architecture.md), [`docs/capability_cartridges.md`](docs/capability_cartridges.md), and [`server/README.md`](server/README.md) for full details.

@@ -50,7 +50,10 @@ To serve **Slot 0 (Memory)** alongside up to **3 capability cartridges (Slots 1â
    - Pass-0 probe (`magic=0x6`): `gate_mode = 9` (`1|8`, Read+Write+Skill) or `15` (`7|8`, Write+Skill) emits reserved sentinel tokens `200025` (Slot 1 Rust), `200026` (Slot 2 Three.js), or `200027` (Slot 3 Z3) when `(R=0, W=0)`.
    - Adapter replay (`magic=0x7`): `(0x7 << 28) | ((slot & 0x3) << 16) | round(scale * 256)`.
    - Per-request override: `X-Fok-Skill: rust|threejs|z3|off`.
-   - Set `definition.prefill_capacity: 8192` in your Loom deploy JSON for long agent system prompts (`dsh` / Hermes).
+   - Recommended Loom `definition` settings in your deploy JSON for long agentic sessions (`dsh` / Hermes):
+     - `"prefill_capacity": 8192` (handles long agent system prompts cleanly),
+     - `"checkpoint_capacity": 4` (enables `LoomBackend` automatic `POST /v1/checkpoints/{name}` pin + `X-Loom-Checkpoint` rewind, preserving **`99%+` KV+GDN recurrent cache hits** across FOK replays even at `100K+` context),
+     - `"prefix_cache_capacity": 6` (retains multiple intermediate GDN prefix checkpoints instead of sticking on the first `8,192`-token boundary).
 
 See [`../docs/capability_cartridges.md`](../docs/capability_cartridges.md) for the full cartridge distillation cookbook.
 
@@ -76,7 +79,8 @@ looped-fok serve \
   --store ~/.local/share/looped-fok/memories.db \
   --top-k 8 --write-top-k 12 \
   --default-temperature 1.0 --default-top-p 1.0 \
-  --enable-skills
+  --dashboard \
+  --enable-skills   # omit for memory-only mode; pass --no-auto-learn to disable post-exploration distillation
 
 # 3. Qualify the deployment with doctor + isolated cross-backend parity checks
 looped-fok doctor --url http://127.0.0.1:8190
@@ -117,6 +121,7 @@ hf download outerreaches/inkling-2-mini-looped-fok-sidecars \
   --fok-adapter ./fok-sidecars/fok_coda_adapter.gguf \
   --public-model inkling-fok-memory \
   --default-temperature 1.0 --default-top-p 1.0 \
+  --dashboard \
   --enable-skills
 
 # 4. Verify end-to-end parity (7/7 PASS on M4 Pro 48 GB)

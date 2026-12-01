@@ -67,6 +67,9 @@ Could a `28.3 MB` Post-Coda cartridge replace RAG for **brand-new, private factu
 
 **Why?** A Post-Coda adapter sits right before `lm_head` *after* all attention layers have already run. It can dramatically sharpen **skills, syntax, API idioms, and coding discipline** that align with concepts the backbone already represents—but it cannot conjure unseen private entity mappings out of thin air. Conversely, **Pass-0 FOK** excels at detecting *when* a query belongs to a private corpus, making **Pass-0 FOK + KV-Cache RAG** the right architecture for unseen or mutable facts.
 
+### 4. Cross-Platform Backends, Automatic Post-Exploration Learning & Live Observatory (`v0.4.0`)
+The exact same `19.95 MB` / `113 MB` `.gguf` FOK sidecars transfer **zero-shot** across both **AMD ROCm (`Loom 0.3.0`)** and **Apple Silicon (`MLX` single-process, `17.4 GB` Metal RAM, zero-replay in-pass skill dispatch)** with `7/7` parity. In agentic coding workflows (`dsh`), automatic Loom GDN+KV checkpoint rewind preserves `99%+` prefix cache hits across `100K+`-token sessions, `--auto-learn` distills durable repo knowledge automatically when a multi-step tool exploration finishes, and `--dashboard` adds an optional zero-dependency live observatory console.
+
 ---
 
 ## Try It Yourself

@@ -41,9 +41,9 @@ Inkling 2 Mini unrolls 24 physical layers into 48 execution slots:
 ## 3. 32-Bit `fok_ctrl` Control Word (`magic = 0x6`)
 
 ```
-Bits 31..28 : magic = 0x6 (Unified Stage D.2 / B.3+ protocol)
-Bits 27..24 : scope = 9   (prefill-only Pass 0->1 + Pass 1->2)
-Bits 23..20 : gate_mode   (0 = force Read ON; 1 = Pass-0 Read+Write; 7 = Write-Only when store empty)
+Bits 31..28 : magic = 0x6 (Unified Stage D.2 / Stage H protocol)
+Bits 27..24 : scope = 6   (span_last-only Pass 0->1 + Pass 1->2 steering; KV prefix-cache invariant)
+Bits 23..20 : gate_mode   (0 = force Read ON; 1 = Read+Write; 7 = Write-Only; 9 = Read+Write+Skill; 15 = Write+Skill)
 Bits 19..16 : vec_id = 1  (v_oracle slot)
 Bits 15..14 : reader_slot (0..2)
 Bit  13     : is_lin      (0 = 64-unit SiLU MLP; 1 = linear reader)
@@ -83,9 +83,17 @@ To make memory reads, writes, updates, and deletions feel completely natural wit
 
 ---
 
-## 6. OpenAI-Compatible Harness Proxy (`looped_fok.proxy`)
+## 6. Pluggable Backends, OpenAI Proxy & Automatic Post-Exploration Learning (`v0.4.0`)
 
-`looped_fok/proxy.py` exposes a standard OpenAI Chat Completions HTTP+SSE endpoint (`127.0.0.1:8190/v1`) in front of Loom 0.3.0 (`127.0.0.1:8189`):
-- **Harness Normalization:** Converts `role: "developer"` → `"system"`, list-structured text content → string, bypasses auxiliary `session-title-llm` calls (`max_tokens <= 64`), and reorders trailing harness runtime-context snapshots (`"Current runtime context..."`) ahead of the user message so `span_last` sits directly after the real user turn.
-- **Agentic Tool-Loop Guard:** Only fresh user turns (`messages[-1].role == "user"`) engage Read+Write FOK; intermediate `role == "tool"` turns pass straight through (`fok_ctrl = None`).
-- **Zero-Race Persistence:** Atomic JSON disk persistence (`GeneralMemoryStore(persist_path=...)`) serialized with `write_lock` so immediate follow-up CLI invocations never race an in-flight background commit.
+`looped_fok/proxy.py` (`looped-fok serve`) exposes a standard OpenAI Chat Completions HTTP+SSE endpoint (`:8190/v1`) decoupled from any single inference engine via the `FOKBackend` interface (`looped_fok/backends/base.py`):
+
+- **Loom 0.3.0 Backend (`LoomBackend`, AMD ROCm):**
+  - Tracks each multi-turn conversation via deterministic `X-Loom-Session: fok-<hash>` headers while keeping auxiliary calls and background extractors `ephemeral=True`.
+  - Before each multi-turn Pass-0 probe, pins Inkling 2 Mini's live GDN recurrent + KV frontier via `POST /v1/checkpoints/{name}` (`~0.3–0.5 ms`). On `(0, 0)`, releases the pin as token 1 streams; on `(1, 0)`, `(0, 1)`, `(1, 1)`, or Skill Dispatch, rewinds the same session via `X-Loom-Checkpoint` (`99%+` cached token reuse even at `100K+` context, with `409` busy-retire retry, `400` history-mismatch fallback, and auto-disable when `checkpoint_capacity=0`).
+- **Native Apple Silicon Backend (`MLXBackend`, macOS arm64):**
+  - Runs Inkling 2 Mini (`mlx-community/Inkling-2-Mini-4bit`) + the exact same `.gguf` FOK sidecars in a single process with zero conversion.
+  - Taps raw unnormalized `[h11; h17]` after physical layers 11 and 17 and injects `+0.35 · v_oracle` **before** `unweighted_rms_norm` into the loop message bank for 100% zero-shot probe transfer (`8/8` probes, `7/7` live parity on M4 Pro 48 GB).
+  - Applies Pass-0 skill slots (`Slot 1..3`) **in-pass before `lm_head`** (`0 ms` replay overhead) and clones immutable MLX KV+Conv caches (`0.09 ms` restore) for memory replays.
+- **Harness Normalization & Agentic Safety:** Converts `role: "developer"` → `"system"`, preserves multimodal `image_url` content parts, handles `Transfer-Encoding: chunked`, bypasses auxiliary `session-title-llm` calls, reorders trailing harness runtime-context snapshots, and uses `scale=0.0` with `fok_prefill` on agentic/deep-context `(0, 1)` and deep-context `(1, 0)` turns to preserve memory awareness without Slot-0 CoT drift.
+- **Automatic Post-Exploration Memory (`--auto-learn`, enabled by default):** While `role == "tool"` turns pass through without FOK probing, when a multi-step tool loop (`>= 2` tool results) ends with a clean substantial summary (`>= 240` chars, no `tool_calls`, `finish_reason == "stop"`), an ephemeral background distiller (`source: "auto_explore"`, `allow_delete=False`) extracts up to 4 deduplicated durable facts automatically.
+- **Zero-Race Persistence & Observatory:** WAL-mode `SQLiteMemoryStore` + FTS5 BM25 (`<1 ms` bounded top-k retrieval at `10,000` active memories) with a pending-write ordering barrier, REST CRUD + version lineage endpoints, optional Bearer auth/CORS, and an opt-in NERV-styled live observatory dashboard (`--dashboard`).
