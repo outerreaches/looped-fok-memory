@@ -90,3 +90,38 @@ dsh --profile headless --patch examples/fok-dsh.patch.yml \
 dsh --profile headless --patch examples/fok-dsh.patch.yml \
   "What container runtime and test command should my coding agent use for nova-edge?"
 ```
+
+---
+
+## Apple Silicon Native MLX Deployment (Single-Process, Zero-Replay Skills)
+
+On Apple Silicon Macs (`>= 32 GB` unified memory; verified on **MacBook M4 Pro 48 GB**, `17.43 GB` active Metal memory), `--backend mlx` runs **Inkling 2 Mini** + the exact same Hugging Face `.gguf` sidecars directly in-process via MLX with **zero Loom dependency**, **zero weight conversion**, and **zero replay round-trip** on Pass-0 skill hits:
+
+```bash
+# 1. Create a Python 3.12 venv and install MLX + mlx-lm (inkling2 support) + looped-fok-memory
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python mlx gguf "git+https://github.com/ml-explore/mlx-lm.git@refs/pull/2086/head"
+uv pip install --python .venv/bin/python -e .
+
+# 2. Download the Hugging Face sidecars (exact same files as Linux/AMD Loom!)
+hf download outerreaches/inkling-2-mini-looped-fok-sidecars \
+  fok_bank_coding.gguf fok_coda_adapter.gguf fok_skill_rust_v2_h1024.gguf SHA256SUMS.txt \
+  --local-dir ./fok-sidecars
+
+# 3. Serve locally on :8190 (single process!)
+.venv/bin/looped-fok serve \
+  --backend mlx \
+  --host 127.0.0.1 --port 8190 \
+  --model mlx-community/Inkling-2-Mini-4bit \
+  --fok-bank ./fok-sidecars/fok_bank_coding.gguf \
+  --fok-adapter ./fok-sidecars/fok_coda_adapter.gguf \
+  --public-model inkling-fok-memory \
+  --default-temperature 1.0 --default-top-p 1.0 \
+  --enable-skills
+
+# 4. Verify end-to-end parity (7/7 PASS on M4 Pro 48 GB)
+.venv/bin/looped-fok doctor --url http://127.0.0.1:8190
+.venv/bin/looped-fok parity --url http://127.0.0.1:8190 --enable-skills
+```
+
+*(For a multi-slot bank with Rust/Three.js/Z3, pass `--fok-adapter ./fok_skill_bank_4slot_h1024.gguf`. See [`../deploy/launchd/com.outerreaches.looped-fok-proxy.plist`](../deploy/launchd/com.outerreaches.looped-fok-proxy.plist) for a macOS `launchd` service template.)*

@@ -1222,7 +1222,9 @@ def build_proxy_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Ar
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8190)
     ap.add_argument("--upstream", default="http://127.0.0.1:8189")
-    ap.add_argument("--model", default="inkling-stage-e", help="Upstream model id")
+    ap.add_argument("--model", default="inkling-stage-e", help="Upstream model id (or HF/local MLX model path for --backend mlx)")
+    ap.add_argument("--fok-bank", default=None, help="Path to fok_bank_coding.gguf (required for in-process --backend mlx)")
+    ap.add_argument("--fok-adapter", default=None, help="Path to Post-Coda adapter or 4-slot skill bank GGUF (for --backend mlx)")
     ap.add_argument("--public-model", default="inkling-fok-memory", help="Public OpenAI model id")
     ap.add_argument("--store", default=str(Path.home() / ".local/share/looped-fok/memories.db"))
     ap.add_argument("--bank-manifest", default=None, help="Path to JSON/TOML bank manifest (slots + optional SHA-256 artifacts)")
@@ -1264,14 +1266,38 @@ def run_proxy_from_args(args: argparse.Namespace) -> None:
     upstream = str(_opt("upstream", "http://127.0.0.1:8189"))
     model = str(_opt("model", "inkling-stage-e"))
     reader = str(_opt("reader", "mlp"))
-    backend = create_backend(
-        backend_kind,
-        base_url=upstream,
-        model=model,
-        alpha=manifest.alpha,
-        reader=reader,
-        scope=manifest.scope,
-    )
+    if backend_kind == "mlx":
+        fok_bank = _opt("fok_bank", None)
+        fok_adapter = _opt("fok_adapter", None)
+        # Allow resolving fok_bank / fok_adapter automatically from manifest artifacts when omitted
+        if (not fok_bank or not fok_adapter) and manifest.artifacts:
+            base_dir = Path(manifest_path).parent if manifest_path else Path.cwd()
+            for art in manifest.artifacts:
+                p_art = Path(art.path).expanduser()
+                if not p_art.is_absolute():
+                    p_art = (base_dir / p_art).resolve()
+                if not fok_bank and art.role == "fok_bank":
+                    fok_bank = str(p_art)
+                if not fok_adapter and art.role in ("adapter_bank", "slot0_memory"):
+                    fok_adapter = str(p_art)
+        backend = create_backend(
+            "mlx",
+            model_path=model,
+            fok_bank_path=fok_bank,
+            fok_adapter_path=fok_adapter,
+            alpha=manifest.alpha,
+            reader=reader,
+            model_name=str(_opt("public_model", "inkling-fok-memory")),
+        )
+    else:
+        backend = create_backend(
+            backend_kind,
+            base_url=upstream,
+            model=model,
+            alpha=manifest.alpha,
+            reader=reader,
+            scope=manifest.scope,
+        )
 
     api_key = _opt("api_key", None) or os.environ.get("LOOPED_FOK_API_KEY") or None
     state = FOKProxyState(

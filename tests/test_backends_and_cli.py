@@ -37,7 +37,10 @@ from looped_fok.manifest import SidecarArtifact, sha256_file
 from looped_fok.parity import run_parity_suite
 from looped_fok.proxy import FOKProxyState, make_handler, normalize_loom_payload
 
-from test_proxy_integration import MockLoomUpstream
+try:
+    from tests.test_proxy_integration import MockLoomUpstream
+except ImportError:
+    from test_proxy_integration import MockLoomUpstream
 
 
 def _sse_lines(deltas: list[dict[str, Any]]) -> list[bytes]:
@@ -153,8 +156,9 @@ class TestManifestAndBackends(unittest.TestCase):
                 loaded.verify_artifacts(base_dir=td_p)
 
     def test_backend_factory_stubs_and_native_skill_zero_replay(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            create_backend("mlx")
+        # On non-Apple hosts raises RuntimeError (missing mlx); on macOS raises FileNotFoundError/ValueError on bogus path
+        with self.assertRaises(Exception):
+            create_backend("mlx", model_path="/nonexistent/looped-fok-test-model")
         with self.assertRaises(NotImplementedError):
             create_backend("llamacpp")
         with self.assertRaises(ValueError):

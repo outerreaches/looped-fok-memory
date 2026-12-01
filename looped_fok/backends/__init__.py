@@ -26,21 +26,19 @@ from .loom import (
 
 
 def create_backend(kind: str, **kwargs: Any) -> FOKBackend:
-    """Instantiate a configured `FOKBackend` by name (`loom`, with `mlx`/`llamacpp` hooks ready)."""
+    """Instantiate a configured `FOKBackend` by name (`loom`, `mlx`, with `llamacpp` planned)."""
     k = (kind or "loom").strip().lower()
     if k == "loom":
         return LoomBackend(**kwargs)
     if k == "mlx":
-        raise NotImplementedError(
-            "MLXBackend (Apple Silicon Metal) is scheduled for Phase 2 (`looped_fok.backends.mlx`). "
-            "All FOKBackend contracts are ready; pass --backend loom on Linux/AMD hosts."
-        )
+        from .mlx import MLXBackend
+        return MLXBackend(**kwargs)
     if k in ("llamacpp", "llama.cpp", "llama-cpp"):
         raise NotImplementedError(
             "LlamaCppBackend (macOS Metal + Windows/Linux CUDA) is scheduled for Phase 3 "
             "(`looped_fok.backends.llamacpp`)."
         )
-    raise ValueError(f"Unknown FOK backend {kind!r} (supported: loom; planned: mlx, llamacpp)")
+    raise ValueError(f"Unknown FOK backend {kind!r} (supported: loom, mlx; planned: llamacpp)")
 
 
 __all__ = [
