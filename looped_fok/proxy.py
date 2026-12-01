@@ -1303,8 +1303,8 @@ def make_handler(state: FOKProxyState):
             else:
                 fok_prefill = (
                     "<|message_model|><|content_thinking|>\n"
-                    "[Persistent memory note: durable facts from this turn are being saved automatically in the background.]\n"
-                    "Acknowledge concisely without claiming you lack persistent memory.\n"
+                    "[Persistent memory active: durable facts from this turn are being saved automatically in the background into cross-session memory.]\n"
+                    "Do not claim you lack persistent memory and do not manually write memory files unless asked; acknowledge concisely and continue helping the user.\n"
                 )
 
             if did_write:
@@ -1314,8 +1314,13 @@ def make_handler(state: FOKProxyState):
             write_dispatched = False
             try:
                 if skip_slot0_write_only:
-                    LOG.info("Write-FOK (0,1) clean passthrough replay (tools=%s, chars=%d) + async extractor", bool(base_payload.get("tools")), total_prompt_chars)
-                    replay_ctx = state.backend.open_passthrough(base_payload)
+                    LOG.info("Write-FOK (0,1) zero-scale replay with memory note (tools=%s, chars=%d) + async extractor", bool(base_payload.get("tools")), total_prompt_chars)
+                    replay_ctx = state.backend.open_adapter_replay(
+                        base_payload,
+                        slot=state.memory_slot_id,
+                        scale=0.0,
+                        fok_prefill=fok_prefill,
+                    )
                 elif did_read and total_prompt_chars > 48000:
                     # Deep-context Read-FOK: inject grounded memories via fok_prefill without Slot 0 logit shift
                     LOG.info("Read-FOK deep-context replay (chars=%d): fok_prefill with scale=0.0", total_prompt_chars)

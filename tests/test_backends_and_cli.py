@@ -518,9 +518,10 @@ class TestHardenedProxyAndCLI(unittest.TestCase):
                 self.assertEqual(obj["choices"][0]["message"]["content"], "Inspecting cartridge docs.")
                 state.drain_pending_writes()
                 self.assertEqual(len(mock.requests), 3)
-                # Replay skipped Slot 0 (no fok_ctrl / no Persistent memory note prefill!)
-                self.assertNotIn("fok_ctrl", mock.requests[1])
-                self.assertNotIn("fok_prefill", mock.requests[1])
+                # Replay kept persistent-memory fok_prefill at scale=0.0 (zero Slot-0 logit shift!)
+                from looped_fok.backends.loom import pack_adapter_ctrl
+                self.assertEqual(mock.requests[1]["fok_ctrl"], pack_adapter_ctrl(0.0, slot=0))
+                self.assertIn("Persistent memory active", mock.requests[1]["fok_prefill"])
                 # Background extractor used non-greedy sampling + reasoning_effort=none + 1280 max_tokens
                 ext_req = mock.requests[2]
                 self.assertGreater(ext_req["temperature"], 0.0)

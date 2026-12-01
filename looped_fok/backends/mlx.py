@@ -899,7 +899,7 @@ class MLXBackend(FOKBackend):
         content, reasoning = "", ""
         finish_reason = "stop"
         usage = None
-        with self.open_passthrough(payload) as stream:
+        with self.open_passthrough(payload, ephemeral=True) as stream:
             for line in stream:
                 s = line.decode("utf-8", "ignore").strip()
                 if not s.startswith("data:"):
