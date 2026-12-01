@@ -259,6 +259,97 @@ class SQLiteMemoryStore:
             self._conn.execute("DELETE FROM memories")
             self._conn.execute("DELETE FROM memories_fts")
 
+    def get(self, item_id: str) -> MemoryItem | None:
+        row = self._conn.execute("SELECT * FROM memories WHERE item_id = ?", (item_id,)).fetchone()
+        return self._row_to_item(row) if row is not None else None
+
+    def history(self, item_id_or_key: str) -> list[MemoryItem]:
+        """Return full lineage (active, superseded, deleted) for an item_id or key."""
+        row = self._conn.execute("SELECT * FROM memories WHERE item_id = ?", (item_id_or_key,)).fetchone()
+        if row is not None:
+            chain: list[MemoryItem] = []
+            seen: set[str] = set()
+            cur: MemoryItem | None = self._row_to_item(row)
+            while cur is not None and cur.item_id not in seen:
+                chain.append(cur)
+                seen.add(cur.item_id)
+                cur = self.get(cur.supersedes) if cur.supersedes else None
+            head = item_id_or_key
+            while True:
+                nrow = self._conn.execute("SELECT * FROM memories WHERE supersedes = ?", (head,)).fetchone()
+                if nrow is None or nrow["item_id"] in seen:
+                    break
+                nxt = self._row_to_item(nrow)
+                chain.append(nxt)
+                seen.add(nxt.item_id)
+                head = nxt.item_id
+            return sorted(chain, key=lambda x: (x.version, x.item_id))
+        rows = self._conn.execute(
+            "SELECT * FROM memories WHERE key = ? ORDER BY version ASC, updated_at ASC",
+            (item_id_or_key,),
+        ).fetchall()
+        return [self._row_to_item(r) for r in rows]
+
+    def search(self, query: str, context: dict | None = None, top_k: int = 20) -> list[MemoryItem]:
+        """FTS5 BM25 search over active memories (respecting ScopePolicyFilter when `context` is given)."""
+        q = query.strip()
+        if not q:
+            return self.active_items(context, limit=top_k) if context is not None else self.all_active_unfiltered(limit=top_k)
+        fts_q = _fts_query_from_text(q)
+        if not fts_q:
+            return []
+        if context is not None:
+            where, params = self._scope_where(context)
+            sql = (
+                f"SELECT m.* FROM memories_fts f JOIN memories m ON m.item_id = f.item_id "
+                f"WHERE memories_fts MATCH ? AND {where} ORDER BY bm25(memories_fts) LIMIT ?"
+            )
+            rows = self._conn.execute(sql, [fts_q, *params, top_k * 2]).fetchall()
+            return self._policy.filter_candidates([self._row_to_item(r) for r in rows], context)[:top_k]
+        sql = (
+            "SELECT m.* FROM memories_fts f JOIN memories m ON m.item_id = f.item_id "
+            "WHERE memories_fts MATCH ? AND m.status = 'active' ORDER BY bm25(memories_fts) LIMIT ?"
+        )
+        rows = self._conn.execute(sql, [fts_q, top_k]).fetchall()
+        return [self._row_to_item(r) for r in rows]
+
+    def export_jsonl(self, path: str | Path, context: dict | None = None, include_inactive: bool = False) -> int:
+        """Export memories to portable UTF-8 JSONL (one `MemoryItem` per line)."""
+        from dataclasses import asdict
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if include_inactive:
+            rows = self._conn.execute("SELECT * FROM memories ORDER BY updated_at ASC").fetchall()
+            items = [self._row_to_item(r) for r in rows]
+        elif context is not None:
+            items = self.active_items(context)
+        else:
+            items = self.all_active_unfiltered()
+        lines = [json.dumps(asdict(it), ensure_ascii=False) for it in items]
+        p.write_text(("\n".join(lines) + ("\n" if lines else "")), encoding="utf-8")
+        return len(lines)
+
+    def import_jsonl(self, path: str | Path) -> int:
+        """Import memories from a portable UTF-8 JSONL file inside one ACID SQLite transaction."""
+        p = Path(path)
+        count = 0
+        with self.batch():
+            for raw in p.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                d = json.loads(line)
+                self.add(MemoryItem(**d))
+                count += 1
+        return count
+
+    def checkpoint(self) -> None:
+        """Flush SQLite WAL frames cleanly back into the main database file."""
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error:
+            pass
+
     def _scope_where(self, context: dict | None) -> tuple[str, list]:
         """Push tenant/scope predicates into SQLite index when context is provided."""
         clauses = ["m.status = 'active'"]

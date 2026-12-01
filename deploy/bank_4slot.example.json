@@ -1,0 +1,52 @@
+{
+  "name": "inkling2-4slot-stage-h",
+  "alpha": 0.35,
+  "reader": "mlp",
+  "scope": 6,
+  "slots": [
+    {
+      "name": "memory",
+      "slot": 0,
+      "scale": 1.0,
+      "description": "Stage E.2 KL-regularized memory-active Post-Coda SwiGLU adapter"
+    },
+    {
+      "name": "rust",
+      "slot": 1,
+      "scale": 1.0,
+      "sentinel_token": "<|unused_200025|>",
+      "description": "Rust systems v2 capability cartridge (92% clippy_clean@1, 96% test_pass@1)"
+    },
+    {
+      "name": "threejs",
+      "slot": 2,
+      "scale": 0.8,
+      "sentinel_token": "<|unused_200026|>",
+      "description": "Three.js / WebGL voxel capability cartridge"
+    },
+    {
+      "name": "z3",
+      "slot": 3,
+      "scale": 1.0,
+      "sentinel_token": "<|unused_200027|>",
+      "description": "Z3 SMT formal-verification capability cartridge"
+    }
+  ],
+  "artifacts": [
+    {
+      "role": "fok_bank",
+      "path": "./fok-sidecars/fok_bank_coding.gguf",
+      "sha256": "603a6eeccb7b504b93bcde7e8381aab3708d8e98406671524bf5ece3ca988ae6"
+    },
+    {
+      "role": "slot0_memory",
+      "path": "./fok-sidecars/fok_coda_adapter.gguf",
+      "sha256": "e7841bdb313b89ee3f8ab74ddf2ebca650f2777583644b635b068079cb96430e"
+    },
+    {
+      "role": "slot1_rust_v2",
+      "path": "./fok-sidecars/fok_skill_rust_v2_h1024.gguf",
+      "sha256": "8799fafdb2df982e8df23ef8d1589dee5d022e67582598b4ebf79f15d3eb1244"
+    }
+  ]
+}

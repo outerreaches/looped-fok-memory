@@ -1,5 +1,18 @@
-"""Looped FOK Memory: Policy-decoupled on-GPU Read+Write memory for looped transformers."""
+"""Looped FOK Memory: Policy-decoupled on-GPU Read+Write memory & capability cartridges for looped transformers."""
 
+from .backends import (
+    BackendCapabilities,
+    FOKBackend,
+    FOKSignal,
+    LoomBackend,
+    UNIFIED_TOKENS,
+    create_backend,
+    pack_adapter_ctrl,
+    pack_ctrl,
+)
+from .client import UnifiedFOKClient
+from .manifest import BankManifest, SidecarArtifact, SkillSlotSpec
+from .sqlite_store import SQLiteMemoryStore
 from .store import (
     CATEGORY_LIST,
     CATEGORY_TOKENS,
@@ -8,22 +21,25 @@ from .store import (
     PolicyFilter,
     ScopePolicyFilter,
 )
-from .sqlite_store import SQLiteMemoryStore
-from .client import (
-    UNIFIED_TOKENS,
-    UnifiedFOKClient,
-    pack_ctrl,
-)
 
 __all__ = [
+    "BackendCapabilities",
+    "BankManifest",
     "CATEGORY_LIST",
     "CATEGORY_TOKENS",
-    "UNIFIED_TOKENS",
+    "FOKBackend",
+    "FOKSignal",
     "GeneralMemoryStore",
-    "SQLiteMemoryStore",
+    "LoomBackend",
     "MemoryItem",
     "PolicyFilter",
+    "SQLiteMemoryStore",
     "ScopePolicyFilter",
+    "SidecarArtifact",
+    "SkillSlotSpec",
+    "UNIFIED_TOKENS",
     "UnifiedFOKClient",
+    "create_backend",
+    "pack_adapter_ctrl",
     "pack_ctrl",
 ]

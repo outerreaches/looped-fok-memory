@@ -78,7 +78,7 @@
 ## Security & Trust Model
 
 > [!WARNING]
-> **Trusted Localhost Only (Not Multi-Tenant Auth):** `looped_fok.proxy` is designed for **single-user, trusted-local-caller** deployment bound to `127.0.0.1`. Callers supply their own `X-FOK-Scope` / `X-FOK-Tenant` headers, and admin endpoints (`GET/DELETE /fok/memories`) are unauthenticated. Do not expose `:8190` to untrusted networks without placing an authenticated reverse proxy in front of it. Configure a distinct `X-FOK-Scope` per workspace (e.g., `repo:<name>`) to isolate projects. `ScopePolicyFilter` is **fail-closed** when `context` is absent (returning `[]`).
+> **Trusted Localhost Default (Optional Bearer Auth):** `looped-fok serve` (`looped_fok.proxy`) defaults to **single-user, trusted-local-caller** mode bound to `127.0.0.1`. Callers supply `X-FOK-Scope` / `X-FOK-Tenant` headers to isolate workspaces; `ScopePolicyFilter` is **fail-closed** when `context` is absent (returning `[]`). When exposing the proxy on a LAN or browser tool, set `--api-key` (or `LOOPED_FOK_API_KEY`) and `--cors-origin` (or place an authenticated TLS reverse proxy in front).
 
 ---
 
@@ -89,10 +89,11 @@ pip install -e ".[dev]"
 python3 -m unittest discover -s tests -v
 ```
 
-### Run the OpenAI-Compatible Memory Proxy (with `dsh`)
+### Run the OpenAI-Compatible Memory Proxy (`looped-fok` CLI)
 
 ```bash
-python3 -m looped_fok.proxy \
+looped-fok serve \
+  --backend loom \
   --host 127.0.0.1 --port 8190 \
   --upstream http://127.0.0.1:8189 \
   --model inkling-stage-e \
@@ -103,7 +104,18 @@ python3 -m looped_fok.proxy \
   --enable-skills  # optional: enables Stage H on-GPU Pass-0 skill routing (Slots 1-3)
 ```
 
-Use `X-Fok-Skill: rust|threejs|z3|off` on any request to force or bypass a capability slot. See [`examples/quickstart_coding_agent.py`](examples/quickstart_coding_agent.py), [`examples/custom_policy_filter.py`](examples/custom_policy_filter.py), [`docs/architecture.md`](docs/architecture.md), [`docs/capability_cartridges.md`](docs/capability_cartridges.md), and [`server/README.md`](server/README.md) for full details.
+*(Or pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 activation checks.)*
+
+### CLI Diagnostics, Memory Management & Cross-Backend Parity
+
+```bash
+looped-fok doctor --url http://127.0.0.1:8190
+looped-fok parity --url http://127.0.0.1:8190 --enable-skills
+looped-fok mem list --store ~/.local/share/looped-fok/memories.db
+looped-fok mem export ./backup.jsonl --store ~/.local/share/looped-fok/memories.db
+```
+
+Use `X-Fok-Skill: rust|threejs|z3|off` on any request to force or bypass a capability slot. Service templates for Linux (`systemd`), macOS (`launchd`), and Windows (`PowerShell`) live in [`deploy/`](deploy/). See [`examples/quickstart_coding_agent.py`](examples/quickstart_coding_agent.py), [`examples/custom_policy_filter.py`](examples/custom_policy_filter.py), [`docs/architecture.md`](docs/architecture.md), [`docs/capability_cartridges.md`](docs/capability_cartridges.md), and [`server/README.md`](server/README.md) for full details.
 
 ---
 

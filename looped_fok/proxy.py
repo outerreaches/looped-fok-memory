@@ -2,45 +2,79 @@
 """
 OpenAI-Compatible Streaming Proxy for Unified On-GPU Read+Write Looped FOK (`looped_fok.proxy`).
 
-Sits in front of a single Loom 0.3.0 `inkling-stage-d2` server (`127.0.0.1:8189`) and exposes a
-standard OpenAI Chat Completions API (`127.0.0.1:8190/v1`) for memory-less harnesses like `dsh`
-(DeepSeek Harness), Aider, Cline, or OpenCode.
+Sits in front of any `FOKBackend` (Loom 0.3.0, MLX on Apple Silicon, or patched llama.cpp) and
+exposes a standard OpenAI Chat Completions API (`127.0.0.1:8190/v1`) for memory-less harnesses
+like `dsh`, Hermes, Aider, Cline, or OpenCode.
 
 Features:
+  - Engine-agnostic `FOKBackend` seam (`LoomBackend` default; zero-replay native skill support
+    for Phase 2 `MLXBackend`, plus Phase 3 `LlamaCppBackend`).
+  - Declarative `BankManifest` (`--bank-manifest`) with optional fail-closed SHA-256 verification.
   - Agentic tool-loop guard: only fresh user turns (`messages[-1].role == "user"`) engage FOK;
-    tool-result turns (`role == "tool"`) pass straight through untouched (`fok_ctrl = None`).
-  - Zero-copy SSE streaming on `(0, 0)` turns: buffers only token 0 to inspect `200011..200021`;
-    if normal text/reasoning/tool_call, flushes immediately and streams the rest straight through!
-  - Background async Write-FOK extraction guarded by `write_lock` so user-facing latency stays
-    unaffected while immediate follow-up `dsh headless` calls never race a pending commit.
-  - Persistent JSON-backed `GeneralMemoryStore` with `ScopePolicyFilter` + admin endpoints:
-      GET /health, GET /v1/models, GET /fok/memories, DELETE /fok/memories
+    tool-result turns (`role == "tool"`) and multimodal images pass through cleanly.
+  - Zero-copy SSE streaming on `(0, 0)` turns with immediate TCP cancellation on client disconnect.
+  - Background async Write-FOK extraction guarded by `write_lock` + previous-write -> next-read
+    ordering barrier + graceful drain & SQLite WAL checkpoint on shutdown.
+  - Admin & telemetry endpoints:
+      GET /health[?deep=1], GET /readyz, GET /v1/models, GET /fok/stats,
+      GET/POST/DELETE /fok/memories, PATCH/DELETE /fok/memories/{id}, GET /fok/memories/{id}/history
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+from collections import deque
 import json
 import logging
+import os
 import re
 import signal
 import threading
 import time
-import urllib.error
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .client import EXTRACTOR_SYS, PF_MM, UNIFIED_TOKENS, pack_ctrl
+from .backends import (
+    FOKBackend,
+    LoomBackend,
+    PF_MM,
+    UNIFIED_TOKENS,
+    UpstreamHTTPError,
+    create_backend,
+    inspect_delta_signal,
+    pack_adapter_ctrl,
+    pack_ctrl,
+    strip_leading_thinking_tag,
+)
+from .backends.loom import inspect_skill_token as _inspect_skill_token_manifest
+from .client import EXTRACTOR_SYS
+from .manifest import BankManifest, SkillSlotSpec, load_config_file
 from .sqlite_store import SQLiteMemoryStore
 from .store import CATEGORY_LIST, GeneralMemoryStore, MemoryItem, ScopePolicyFilter
 
 LOG = logging.getLogger("looped_fok.proxy")
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+# Backward-compatible default slot tables derived from BankManifest.default()
+_DEFAULT_MANIFEST = BankManifest.default()
+SKILL_SLOTS: dict[str, tuple[int, float]] = {
+    sp.name: (sp.slot, sp.scale) for sp in _DEFAULT_MANIFEST.slots.values()
+}
+SKILL_TOKENS: dict[str, tuple[str, int, float]] = {
+    tok: (sp.name, sp.slot, sp.scale) for tok, sp in _DEFAULT_MANIFEST.skill_tokens().items()
+}
 
 
-def extract_user_text(msg: dict) -> str:
+def inspect_skill_token(delta: dict[str, Any]) -> tuple[str, int, float] | None:
+    """Detect default on-GPU Pass-0 skill sentinel token emitted at token 0 (Stage H)."""
+    spec = _inspect_skill_token_manifest(delta, _DEFAULT_MANIFEST.skill_tokens())
+    return (spec.name, spec.slot, spec.scale) if spec is not None else None
+
+
+def extract_user_text(msg: dict[str, Any]) -> str:
     content = msg.get("content", "")
     if isinstance(content, str):
         return content
@@ -55,31 +89,44 @@ def extract_user_text(msg: dict) -> str:
     return str(content)
 
 
+def _has_multimodal_parts(content: Any) -> bool:
+    if not isinstance(content, list):
+        return False
+    for p in content:
+        if isinstance(p, dict) and p.get("type") not in (None, "text"):
+            return True
+    return False
+
+
 def normalize_loom_payload(
-    req_body: dict,
+    req_body: dict[str, Any],
     upstream_model: str,
     default_temperature: float | None = None,
     default_top_p: float | None = None,
-) -> tuple[dict, bool]:
-    """Normalize OpenAI/dsh request payloads for Loom 0.3.0 (developer->system, list content->str).
+) -> tuple[dict[str, Any], bool]:
+    """Normalize OpenAI/dsh request payloads while preserving multimodal image parts.
 
     Returns (normalized_payload, is_aux_title_call).
     """
     raw_msgs = req_body.get("messages") or []
-    norm_msgs = []
-    sys_texts = []
+    norm_msgs: list[dict[str, Any]] = []
+    sys_texts: list[str] = []
     for m in raw_msgs:
         nm = dict(m)
         role = nm.get("role", "user")
         if role == "developer":
             role = "system"
             nm["role"] = "system"
-        if isinstance(nm.get("content"), list):
-            nm["content"] = extract_user_text(nm)
-        elif nm.get("content") is None and role != "assistant":
+        content = nm.get("content")
+        if isinstance(content, list):
+            if not _has_multimodal_parts(content):
+                nm["content"] = extract_user_text(nm)
+        elif content is None and role != "assistant":
             nm["content"] = ""
-        if role == "system" and isinstance(nm.get("content"), str):
-            sys_texts.append(nm["content"].lower())
+        if role == "system":
+            sys_txt = extract_user_text(nm)
+            if sys_txt:
+                sys_texts.append(sys_txt.lower())
         norm_msgs.append(nm)
 
     # Harness guard (e.g. dsh): if the harness appends a synthetic runtime-context `user`
@@ -96,8 +143,20 @@ def normalize_loom_payload(
         rt_ctx["role"] = "system"
         norm_msgs.insert(len(norm_msgs) - 1, rt_ctx)
 
-    out: dict = {"model": upstream_model, "messages": norm_msgs, "stream": True}
-    for k in ("temperature", "top_p", "max_tokens", "reasoning_effort", "tools", "tool_choice", "stop", "stream_options"):
+    out: dict[str, Any] = {"model": upstream_model, "messages": norm_msgs, "stream": True}
+    for k in (
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "reasoning_effort",
+        "tools",
+        "tool_choice",
+        "stop",
+        "stream_options",
+        "chat_template_kwargs",
+        "response_format",
+        "seed",
+    ):
         if k in req_body and req_body[k] is not None:
             out[k] = req_body[k]
     if "max_tokens" not in out and req_body.get("max_completion_tokens") is not None:
@@ -113,12 +172,8 @@ def normalize_loom_payload(
     return out, is_aux
 
 
-def build_write_context(norm_msgs: list[dict], max_prev_chars: int = 2400) -> str:
-    """Build recent conversation context for Write-FOK extraction (previous assistant summary + current user turn).
-
-    Handles both direct user declarations and anaphoric requests like
-    'remember those durable architecture facts we just discussed'.
-    """
+def build_write_context(norm_msgs: list[dict[str, Any]], max_prev_chars: int = 2400) -> str:
+    """Build recent conversation context for Write-FOK extraction."""
     user_text = extract_user_text(norm_msgs[-1]) if norm_msgs else ""
     prev_asst = ""
     for m in reversed(norm_msgs[:-1]):
@@ -135,71 +190,8 @@ def build_write_context(norm_msgs: list[dict], max_prev_chars: int = 2400) -> st
     return f"Latest user message:\n{user_text}"
 
 
-SKILL_SLOTS: dict[str, tuple[int, float]] = {
-    "memory": (0, 1.0),
-    "rust": (1, 1.0),
-    "threejs": (2, 0.8),
-    "z3": (3, 1.0),
-}
-
-# Stage H On-GPU Pass-0 Skill Sentinel Tokens (emitted by g_fok_coda_reader when R=0, W=0, skill_probe > 0)
-SKILL_TOKENS: dict[str, tuple[str, int, float]] = {
-    "<|unused_200025|>": ("rust", 1, 1.0),
-    "<|unused_200026|>": ("threejs", 2, 0.8),
-    "<|unused_200027|>": ("z3", 3, 1.0),
-}
-
-
-def inspect_skill_token(delta: dict) -> tuple[str, int, float] | None:
-    """Detect on-GPU Pass-0 skill sentinel token emitted at token 0 (Stage H)."""
-    txt = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
-    if not txt:
-        return None
-    for tok_s, info in SKILL_TOKENS.items():
-        if tok_s in txt:
-            return info
-    return None
-
-
-def strip_leading_thinking_tag(prebuf: list[bytes]) -> list[bytes]:
-    """Remove a literal leading `<|content_thinking|>` tag from Quadrant (0,0) prebuffered SSE deltas."""
-    tag = "<|content_thinking|>"
-    out: list[bytes] = []
-    stripped = False
-    for raw in prebuf:
-        if not stripped:
-            s = raw.decode("utf-8", "ignore").strip()
-            if s.startswith("data:") and s[5:].strip() != "[DONE]":
-                try:
-                    obj = json.loads(s[5:].strip())
-                    ch = (obj.get("choices") or [None])[0]
-                    d = ch.get("delta") if ch else None
-                    if isinstance(d, dict):
-                        changed = False
-                        for k in ("reasoning_content", "content"):
-                            v = d.get(k)
-                            if isinstance(v, str) and v.startswith(tag):
-                                d[k] = v[len(tag):]
-                                changed = True
-                        if changed:
-                            stripped = True
-                            out.append(("data: " + json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
-                            continue
-                except Exception:
-                    pass
-        out.append(raw)
-    return out
-
-
-def pack_adapter_ctrl(scale: float = 1.0, slot: int = 0) -> int:
-    """Pack Stage E / Multi-Slot 32-bit `fok_ctrl` word (magic=0x7) enabling Post-Coda SwiGLU Slot `slot` (0..3)."""
-    aq = max(0, min(8191, int(round(scale * 256.0))))
-    val = (0x7 << 28) | ((slot & 0x3) << 16) | aq
-    return val - 0x100000000 if val >= 0x80000000 else val
-
-
-def parse_ops_resilient(raw: str) -> list[dict]:
-    """Parse JSON array of memory ops, falling back to per-object decoding if one item has a syntax glitch."""
+def parse_ops_resilient(raw: str) -> list[dict[str, Any]]:
+    """Parse JSON array of memory ops, falling back to per-object decoding on minor syntax glitches."""
     s = raw.strip()
     m = re.search(r"\[.*\]", s, flags=re.DOTALL)
     candidate = m.group(0) if m else s
@@ -209,7 +201,6 @@ def parse_ops_resilient(raw: str) -> list[dict]:
             return [x for x in parsed if isinstance(x, dict)]
     except Exception:
         pass
-    # Fallback 1: Python-style single-quoted JSON strings (e.g. "value":'...')
     try:
         py_cand = re.sub(r"\bnull\b", "None", re.sub(r"\btrue\b", "True", re.sub(r"\bfalse\b", "False", candidate)))
         parsed = ast.literal_eval(py_cand)
@@ -217,9 +208,8 @@ def parse_ops_resilient(raw: str) -> list[dict]:
             return [x for x in parsed if isinstance(x, dict)]
     except Exception:
         pass
-    # Fallback 2: recover any valid JSON objects inside the output individually
     dec = json.JSONDecoder()
-    ops: list[dict] = []
+    ops: list[dict[str, Any]] = []
     idx = 0
     while idx < len(s):
         pos = s.find("{", idx)
@@ -235,14 +225,61 @@ def parse_ops_resilient(raw: str) -> list[dict]:
     return ops
 
 
-def inspect_delta_signal(delta: dict) -> tuple[str | None, bool, bool, str | None]:
-    txt = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
-    if not txt:
-        return None, False, False, None
-    for tok_s, (dr, dw, cat) in UNIFIED_TOKENS.items():
-        if tok_s in txt:
-            return tok_s, dr, dw, cat
-    return None, False, False, None
+class ProxyTelemetry:
+    """Thread-safe lightweight in-memory counters and recent write-event ring buffer."""
+
+    def __init__(self, max_events: int = 20) -> None:
+        self._lock = threading.Lock()
+        self.started_at = time.time()
+        self.total_requests = 0
+        self.passthrough_requests = 0
+        self.quadrants: dict[str, int] = {"(0,0)": 0, "(1,0)": 0, "(0,1)": 0, "(1,1)": 0}
+        self.skill_dispatches: dict[str, int] = {}
+        self.probe_count = 0
+        self.probe_latency_ms_sum = 0.0
+        self.upstream_errors = 0
+        self.client_disconnects = 0
+        self.recent_writes: deque[dict[str, Any]] = deque(maxlen=max_events)
+
+    def record_passthrough(self) -> None:
+        with self._lock:
+            self.total_requests += 1
+            self.passthrough_requests += 1
+
+    def record_probe(self, quadrant: str, latency_ms: float, skill_name: str | None = None) -> None:
+        with self._lock:
+            self.total_requests += 1
+            self.probe_count += 1
+            self.probe_latency_ms_sum += latency_ms
+            self.quadrants[quadrant] = self.quadrants.get(quadrant, 0) + 1
+            if skill_name:
+                self.skill_dispatches[skill_name] = self.skill_dispatches.get(skill_name, 0) + 1
+
+    def record_write_event(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            self.recent_writes.append(event)
+
+    def record_error(self, kind: str = "upstream") -> None:
+        with self._lock:
+            if kind == "disconnect":
+                self.client_disconnects += 1
+            else:
+                self.upstream_errors += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            avg_ms = (self.probe_latency_ms_sum / self.probe_count) if self.probe_count else 0.0
+            return {
+                "uptime_s": round(time.time() - self.started_at, 1),
+                "total_requests": self.total_requests,
+                "passthrough_requests": self.passthrough_requests,
+                "quadrants": dict(self.quadrants),
+                "skill_dispatches": dict(self.skill_dispatches),
+                "avg_probe_latency_ms": round(avg_ms, 2),
+                "upstream_errors": self.upstream_errors,
+                "client_disconnects": self.client_disconnects,
+                "recent_writes": list(self.recent_writes),
+            }
 
 
 class FOKProxyState:
@@ -259,6 +296,11 @@ class FOKProxyState:
         default_temperature: float | None = None,
         default_top_p: float | None = None,
         enable_skills: bool = False,
+        *,
+        backend: FOKBackend | None = None,
+        manifest: BankManifest | None = None,
+        api_key: str | None = None,
+        cors_origin: str | None = None,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.upstream_model = upstream_model
@@ -269,6 +311,21 @@ class FOKProxyState:
         self.default_temperature = default_temperature
         self.default_top_p = default_top_p
         self.enable_skills = enable_skills
+        self.manifest = manifest or BankManifest.default()
+        self.api_key = api_key
+        self.cors_origin = cors_origin
+        self.telemetry = ProxyTelemetry()
+
+        if backend is not None:
+            self.backend = backend
+        else:
+            self.backend = LoomBackend(
+                base_url=self.upstream_url,
+                model=self.upstream_model,
+                alpha=alpha,
+                reader=reader,
+                scope=self.manifest.scope,
+            )
 
         if self.store_path.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
             self.store = SQLiteMemoryStore(self.store_path, policy=ScopePolicyFilter(), default_top_k=top_k)
@@ -286,14 +343,18 @@ class FOKProxyState:
                 if m:
                     max_num = max(max_num, int(m.group(1)))
 
+        mem_slot = self.manifest.memory_slot()
+        self.memory_slot_id = mem_slot.slot
+        self.memory_slot_scale = mem_slot.scale
+
+        # Preserve control-word attributes for inspection/backward compatibility
         is_lin = 1 if reader == "lin" else 0
-        # scope=6 (both_passes + is_prefill_last): 1-token span_last steering -> KV prefix-cache invariant!
-        self.ctrl_rw = pack_ctrl(alpha, vec_id=1, gate_mode=1, scope=6, reader_slot=0, is_lin=is_lin)
-        self.ctrl_write_only = pack_ctrl(0.0, vec_id=1, gate_mode=7, scope=6, reader_slot=0, is_lin=is_lin)
-        # Stage H: gate_mode bit 3 (0x8) enables on-GPU Pass-0 Skill Gating (Rust/Three.js/Z3 -> 200025..200027)
-        self.ctrl_rw_skill = pack_ctrl(alpha, vec_id=1, gate_mode=9, scope=6, reader_slot=0, is_lin=is_lin)
-        self.ctrl_write_only_skill = pack_ctrl(0.0, vec_id=1, gate_mode=15, scope=6, reader_slot=0, is_lin=is_lin)
-        self.ctrl_adapter = pack_adapter_ctrl(1.0)
+        self.ctrl_rw = pack_ctrl(alpha, vec_id=1, gate_mode=1, scope=self.manifest.scope, reader_slot=0, is_lin=is_lin)
+        self.ctrl_write_only = pack_ctrl(0.0, vec_id=1, gate_mode=7, scope=self.manifest.scope, reader_slot=0, is_lin=is_lin)
+        self.ctrl_rw_skill = pack_ctrl(alpha, vec_id=1, gate_mode=9, scope=self.manifest.scope, reader_slot=0, is_lin=is_lin)
+        self.ctrl_write_only_skill = pack_ctrl(0.0, vec_id=1, gate_mode=15, scope=self.manifest.scope, reader_slot=0, is_lin=is_lin)
+        self.ctrl_adapter = pack_adapter_ctrl(self.memory_slot_scale, slot=self.memory_slot_id)
+
         self.write_lock = threading.Lock()
         self._pending_cond = threading.Condition()
         self._pending_writes = 0
@@ -322,7 +383,15 @@ class FOKProxyState:
                 th.join(timeout=timeout)
         self._write_threads = [th for th in self._write_threads if th.is_alive()]
 
-    def start_background_extractor(self, write_ctx: str, ctx: dict, write_meta: dict) -> None:
+    def close(self) -> None:
+        self.drain_pending_writes()
+        if hasattr(self.store, "checkpoint"):
+            self.store.checkpoint()
+        if hasattr(self.store, "close"):
+            self.store.close()
+        self.backend.close()
+
+    def start_background_extractor(self, write_ctx: str, ctx: dict[str, Any], write_meta: dict[str, Any]) -> None:
         """Spawn a non-daemon extractor thread; caller MUST have already called begin_pending_write()."""
         def _worker() -> None:
             try:
@@ -340,17 +409,7 @@ class FOKProxyState:
             self._next_id += 1
             return nid
 
-    def open_upstream(self, payload: dict):
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.upstream_url}/v1/chat/completions",
-            data=body,
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream" if payload.get("stream") else "application/json"},
-            method="POST",
-        )
-        return urllib.request.urlopen(req, timeout=1800.0)
-
-    def run_write_extractor(self, write_context: str, ctx: dict, write_meta: dict) -> None:
+    def run_write_extractor(self, write_context: str, ctx: dict[str, Any], write_meta: dict[str, Any]) -> None:
         with self.write_lock:
             t0 = time.perf_counter()
             if hasattr(self.store, "query_for_write"):
@@ -377,18 +436,30 @@ class FOKProxyState:
                 "stream": False,
             }
             try:
-                with self.open_upstream(payload) as resp:
-                    obj = json.loads(resp.read().decode("utf-8", "ignore"))
+                obj = self.backend.run_completion(payload)
                 raw = ((obj.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
                 ops = parse_ops_resilient(raw)
                 if not ops and "{" in raw:
                     LOG.warning("Write extractor returned unparseable JSON (%d chars): %s", len(raw), raw[:300])
             except Exception as e:
                 LOG.warning("Write extractor failed: %s", e)
+                self.telemetry.record_write_event({
+                    "ts": round(time.time(), 2),
+                    "source": "extractor",
+                    "error": str(e)[:200],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                })
                 return
             self.commit_ops(ops, ctx, write_meta, source="extractor", elapsed_ms=(time.perf_counter() - t0) * 1000)
 
-    def commit_ops(self, ops: list[dict], ctx: dict, write_meta: dict, source: str = "inline", elapsed_ms: float = 0.0) -> list[str]:
+    def commit_ops(
+        self,
+        ops: list[dict[str, Any]],
+        ctx: dict[str, Any],
+        write_meta: dict[str, Any],
+        source: str = "inline",
+        elapsed_ms: float = 0.0,
+    ) -> list[str]:
         """Commit parsed memory operations as one atomic batch (caller holds `write_lock`)."""
         applied: list[str] = []
         active_ids = {it.item_id for it in self.store.active_items(ctx)}
@@ -426,6 +497,13 @@ class FOKProxyState:
                     active_ids.discard(tid)
                     applied.append(f"del:{tid}")
         LOG.info("Write-FOK [%s] committed %s in %.1f ms (active=%d)", source, applied, elapsed_ms, len(self.store.active_items(ctx)))
+        self.telemetry.record_write_event({
+            "ts": round(time.time(), 2),
+            "source": source,
+            "applied": applied,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "scope": write_meta.get("scope", "default"),
+        })
         return applied
 
 
@@ -436,35 +514,132 @@ def make_handler(state: FOKProxyState):
         def log_message(self, fmt: str, *args) -> None:
             LOG.debug("%s - " + fmt, self.address_string(), *args)
 
-        def _send_json(self, code: int, obj: dict) -> None:
-            raw = json.dumps(obj).encode("utf-8")
+        def _send_cors_headers(self) -> None:
+            if state.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", state.cors_origin)
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-FOK-Scope, X-FOK-Tenant, X-Fok-Skill")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+
+        def _check_auth(self, path: str) -> bool:
+            if not state.api_key or path in ("/health", "/v1/health", "/readyz"):
+                return True
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth == f"Bearer {state.api_key}":
+                return True
+            self._send_json(401, {"error": "unauthorized"})
+            return False
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
-        def _ctx_from_headers(self) -> tuple[dict, dict]:
+        def _read_json_body(self) -> dict[str, Any] | None:
+            """Read JSON body supporting both Content-Length and Transfer-Encoding: chunked."""
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                if "chunked" in te:
+                    while True:
+                        size_line = self.rfile.readline(64)
+                        if not size_line:
+                            break
+                        size_hex = size_line.split(b";", 1)[0].strip()
+                        chunk_len = int(size_hex, 16)
+                        if chunk_len == 0:
+                            # Consume trailing CRLF/trailers
+                            while True:
+                                trailer = self.rfile.readline(1024)
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    break
+                            break
+                        total += chunk_len
+                        if total > MAX_REQUEST_BODY_BYTES:
+                            self._send_json(413, {"error": "payload_too_large"})
+                            return None
+                        data = self.rfile.read(chunk_len)
+                        chunks.append(data)
+                        self.rfile.readline(4)  # trailing CRLF
+                else:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length > MAX_REQUEST_BODY_BYTES:
+                        self._send_json(413, {"error": "payload_too_large"})
+                        return None
+                    if length > 0:
+                        chunks.append(self.rfile.read(length))
+                raw = b"".join(chunks).decode("utf-8")
+                obj = json.loads(raw) if raw.strip() else {}
+                if not isinstance(obj, dict):
+                    self._send_json(400, {"error": "json_body_must_be_object"})
+                    return None
+                return obj
+            except Exception as exc:
+                self._send_json(400, {"error": f"invalid_json_body: {exc}"})
+                return None
+
+        def _ctx_from_headers(self) -> tuple[dict[str, Any], dict[str, Any]]:
             scope = self.headers.get("X-FOK-Scope", "default").strip() or "default"
             tenant = self.headers.get("X-FOK-Tenant", "default").strip() or "default"
             ctx = {"tenant_id": tenant, "allowed_scopes": [scope, "global"]}
             meta = {"tenant_id": tenant, "scope": scope}
             return ctx, meta
 
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
+            if not self._check_auth(parsed.path):
+                return
             if parsed.path in ("/health", "/v1/health", "/readyz"):
+                qs = parse_qs(parsed.query)
                 n_act = state.store.count_active() if hasattr(state.store, "count_active") else len(state.store.all_active_unfiltered())
-                self._send_json(200, {
+                caps = state.backend.capabilities()
+                info: dict[str, Any] = {
                     "status": "ok",
                     "public_model": state.public_model,
                     "upstream_model": state.upstream_model,
                     "backend": type(state.store).__name__,
+                    "engine_backend": caps.name,
+                    "enable_skills": state.enable_skills,
+                    "mounted_skills": state.manifest.skill_names(),
                     "active_memories": n_act,
                     "pending_writes": state._pending_writes,
-                    "store_path": str(state.store_path),
+                }
+                if not state.api_key:
+                    info["store_path"] = str(state.store_path)
+                code = 200
+                if qs.get("deep", ["0"])[0] == "1":
+                    up = state.backend.health()
+                    info["upstream"] = up
+                    if not up.get("ok"):
+                        info["status"] = "degraded"
+                        code = 503
+                self._send_json(code, info)
+                return
+
+            if parsed.path == "/fok/stats":
+                caps = state.backend.capabilities()
+                self._send_json(200, {
+                    "engine": {
+                        "name": caps.name,
+                        "supports_native_skill_activation": caps.supports_native_skill_activation,
+                        "supports_multimodal": caps.supports_multimodal,
+                        "supports_prefix_cache": caps.supports_prefix_cache,
+                    },
+                    "manifest": state.manifest.to_dict(),
+                    "telemetry": state.telemetry.snapshot(),
                 })
                 return
+
             if parsed.path in ("/v1/models", f"/v1/models/{state.public_model}"):
                 now = int(time.time())
                 self._send_json(200, {
@@ -477,6 +652,32 @@ def make_handler(state: FOKProxyState):
                     }],
                 })
                 return
+
+            if parsed.path.startswith("/fok/memories/") and parsed.path.endswith("/history"):
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) == 4:
+                    mid = parts[2]
+                    state.wait_for_pending_writes()
+                    hist = state.store.history(mid) if hasattr(state.store, "history") else []
+                    self._send_json(200, {
+                        "id": mid,
+                        "history": [
+                            {
+                                "id": it.item_id,
+                                "version": it.version,
+                                "status": it.status,
+                                "supersedes": it.supersedes,
+                                "category": it.category,
+                                "key": it.key,
+                                "value": it.value,
+                                "tags": it.tags,
+                                "scope": it.metadata.get("scope", "default"),
+                            }
+                            for it in hist
+                        ],
+                    })
+                    return
+
             if parsed.path == "/fok/memories":
                 state.wait_for_pending_writes()
                 qs = parse_qs(parsed.query)
@@ -490,22 +691,79 @@ def make_handler(state: FOKProxyState):
                 scope = qs.get("scope", [None])[0] or self.headers.get("X-FOK-Scope")
                 tenant = qs.get("tenant", [None])[0] or self.headers.get("X-FOK-Tenant")
                 if not scope and not tenant:
-                    # Trusted-local default: list all active memories only when explicitly queried with ?all=1 or scope
                     mems = [
                         {"id": it.item_id, "version": it.version, "category": it.category, "key": it.key, "value": it.value, "scope": it.metadata.get("scope", "default")}
                         for it in state.store.all_active_unfiltered()
                     ]
                     self._send_json(200, {"memories": mems})
                     return
-                ctx = {"allowed_scopes": [scope, "global"]} if scope else {}
+                ctx: dict[str, Any] = {"allowed_scopes": [scope, "global"]} if scope else {}
                 if tenant:
                     ctx["tenant_id"] = tenant
                 self._send_json(200, {"memories": state.store.dump_all_active(ctx)})
                 return
+
             self._send_json(404, {"error": "not_found"})
+
+        def do_PATCH(self) -> None:
+            parsed = urlparse(self.path)
+            if not self._check_auth(parsed.path):
+                return
+            if not parsed.path.startswith("/fok/memories/"):
+                self._send_json(404, {"error": "not_found"})
+                return
+            body = self._read_json_body()
+            if body is None:
+                return
+            mid = parsed.path.rsplit("/", 1)[-1]
+            state.wait_for_pending_writes()
+            scope = self.headers.get("X-FOK-Scope")
+            tenant = self.headers.get("X-FOK-Tenant")
+            with state.write_lock:
+                if scope or tenant:
+                    ctx: dict[str, Any] = {"allowed_scopes": [scope, "global"]} if scope else {}
+                    if tenant:
+                        ctx["tenant_id"] = tenant
+                    visible = {it.item_id for it in state.store.active_items(ctx)}
+                    if mid not in visible:
+                        self._send_json(403, {"error": f"memory {mid} not accessible in caller scope"})
+                        return
+                existing = state.store.get(mid) if hasattr(state.store, "get") else None
+                if existing is None or existing.status != "active":
+                    self._send_json(404, {"error": f"unknown active memory {mid}"})
+                    return
+                cat = str(body.get("category", existing.category)).strip()
+                if cat not in CATEGORY_LIST:
+                    self._send_json(400, {"error": f"invalid category {cat!r}"})
+                    return
+                key = str(body.get("key", existing.key)).strip() or existing.key
+                val = str(body.get("value", existing.value)).strip()
+                if not val:
+                    self._send_json(400, {"error": "value must be non-empty"})
+                    return
+                tags = body.get("tags", existing.tags)
+                tags = [str(t).lower() for t in tags if isinstance(t, str)] if isinstance(tags, list) else list(existing.tags)
+                nid = state.next_mem_id()
+                new_item = MemoryItem(nid, cat, key, val, tags, dict(existing.metadata))
+                state.store.update(mid, new_item)
+                updated = state.store.get(nid)
+            self._send_json(200, {
+                "updated": {
+                    "old_id": mid,
+                    "id": nid,
+                    "version": updated.version if updated else existing.version + 1,
+                    "category": cat,
+                    "key": key,
+                    "value": val,
+                    "tags": tags,
+                    "scope": existing.metadata.get("scope", "default"),
+                }
+            })
 
         def do_DELETE(self) -> None:
             parsed = urlparse(self.path)
+            if not self._check_auth(parsed.path):
+                return
             state.wait_for_pending_writes()
             if parsed.path == "/fok/memories":
                 qs = parse_qs(parsed.query)
@@ -513,7 +771,7 @@ def make_handler(state: FOKProxyState):
                 tenant = qs.get("tenant", [None])[0] or self.headers.get("X-FOK-Tenant")
                 with state.write_lock:
                     if scope or tenant:
-                        ctx = {"allowed_scopes": [scope]} if scope else {}
+                        ctx: dict[str, Any] = {"allowed_scopes": [scope]} if scope else {}
                         if tenant:
                             ctx["tenant_id"] = tenant
                         with state.store.batch():
@@ -548,6 +806,7 @@ def make_handler(state: FOKProxyState):
 
         def _stream_passthrough(self, upstream_resp, prebuffered: list[bytes] | None = None) -> None:
             self.send_response(200)
+            self._send_cors_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
@@ -560,13 +819,15 @@ def make_handler(state: FOKProxyState):
                 for line in upstream_resp:
                     self.wfile.write(line)
                     self.wfile.flush()
-            except BrokenPipeError:
-                pass
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                state.telemetry.record_error("disconnect")
+            finally:
+                upstream_resp.close()
 
-        def _collect_non_stream(self, upstream_resp) -> dict:
+        def _collect_non_stream(self, upstream_resp) -> dict[str, Any]:
             """Collect an SSE upstream response into a single OpenAI non-streaming JSON response."""
             content, reasoning, finish_reason = "", "", "stop"
-            tool_calls: dict[int, dict] = {}
+            tool_calls: dict[int, dict[str, Any]] = {}
             cid, created, model_name = f"chatcmpl-fok-{int(time.time())}", int(time.time()), state.public_model
             usage = None
             for line in upstream_resp:
@@ -593,7 +854,9 @@ def make_handler(state: FOKProxyState):
                     content += d["content"]
                 for tc in d.get("tool_calls") or []:
                     idx = tc.get("index", 0)
-                    slot = tool_calls.setdefault(idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}})
+                    slot = tool_calls.setdefault(
+                        idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}}
+                    )
                     if tc.get("id"):
                         slot["id"] = tc["id"]
                     fn = tc.get("function") or {}
@@ -601,12 +864,12 @@ def make_handler(state: FOKProxyState):
                         slot["function"]["name"] += fn["name"]
                     if fn.get("arguments"):
                         slot["function"]["arguments"] += fn["arguments"]
-            msg: dict = {"role": "assistant", "content": content}
+            msg: dict[str, Any] = {"role": "assistant", "content": content}
             if reasoning:
                 msg["reasoning_content"] = reasoning
             if tool_calls:
                 msg["tool_calls"] = [tool_calls[k] for k in sorted(tool_calls)]
-            out = {
+            out: dict[str, Any] = {
                 "id": cid,
                 "object": "chat.completion",
                 "created": created,
@@ -617,19 +880,69 @@ def make_handler(state: FOKProxyState):
                 out["usage"] = usage
             return out
 
+        def _handle_post_memory(self) -> None:
+            body = self._read_json_body()
+            if body is None:
+                return
+            ctx, meta = self._ctx_from_headers()
+            cat = str(body.get("category", "project_state")).strip()
+            if cat not in CATEGORY_LIST:
+                self._send_json(400, {"error": f"invalid category {cat!r} (expected one of {CATEGORY_LIST})"})
+                return
+            val = str(body.get("value", "")).strip()
+            if not val:
+                self._send_json(400, {"error": "value is required"})
+                return
+            key = str(body.get("key") or "").strip()
+            if not key:
+                words = [w for w in re.sub(r"[^a-z0-9]+", " ", val.lower()).split() if len(w) >= 3][:4]
+                key = "_".join(words) or "memory_note"
+            raw_tags = body.get("tags") or []
+            tags = [str(t).lower() for t in raw_tags if isinstance(t, str)] if isinstance(raw_tags, list) else []
+            if not tags:
+                tags = [w for w in key.split("_") if len(w) >= 3][:5]
+            if isinstance(body.get("scope"), str) and body["scope"].strip():
+                meta["scope"] = body["scope"].strip()
+            if isinstance(body.get("tenant_id"), str) and body["tenant_id"].strip():
+                meta["tenant_id"] = body["tenant_id"].strip()
+            if isinstance(body.get("visibility"), str) and body["visibility"].strip():
+                meta["visibility"] = body["visibility"].strip()
+
+            state.wait_for_pending_writes()
+            with state.write_lock:
+                nid = str(body.get("id") or "").strip() or state.next_mem_id()
+                item = MemoryItem(nid, cat, key, val, tags, meta)
+                state.store.add(item)
+            self._send_json(201, {
+                "created": {
+                    "id": nid,
+                    "version": 1,
+                    "category": cat,
+                    "key": key,
+                    "value": val,
+                    "tags": tags,
+                    "scope": meta.get("scope", "default"),
+                }
+            })
+
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            if not self._check_auth(parsed.path):
+                return
+            if parsed.path == "/fok/memories":
+                self._handle_post_memory()
+                return
             if parsed.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "not_found"})
                 return
 
-            length = int(self.headers.get("Content-Length", "0"))
-            req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+            req_body = self._read_json_body()
+            if req_body is None:
+                return
             want_stream = bool(req_body.get("stream", False))
             messages = req_body.get("messages") or []
             ctx, write_meta = self._ctx_from_headers()
 
-            # Normalize OpenAI/dsh fields for Loom 0.3.0 (developer->system, list content->str)
             base_payload, is_aux = normalize_loom_payload(
                 req_body,
                 state.upstream_model,
@@ -643,150 +956,152 @@ def make_handler(state: FOKProxyState):
             user_text = extract_user_text(norm_msgs[-1]) if is_user_turn else ""
 
             if not is_user_turn:
+                state.telemetry.record_passthrough()
                 LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
                 try:
-                    with state.open_upstream(base_payload) as resp:
+                    with state.backend.open_passthrough(base_payload) as resp:
                         if want_stream:
                             self._stream_passthrough(resp)
                         else:
                             self._send_json(200, self._collect_non_stream(resp))
-                except urllib.error.HTTPError as e:
-                    err_body = e.read().decode("utf-8", "ignore")
-                    LOG.error("Upstream passthrough %d: %s", e.code, err_body[:400])
-                    self._send_json(e.code, {"error": err_body})
+                except UpstreamHTTPError as e:
+                    state.telemetry.record_error("upstream")
+                    LOG.error("Upstream passthrough %d: %s", e.status_code, e.body[:400])
+                    self._send_json(e.status_code, {"error": e.body})
+                except Exception as e:
+                    state.telemetry.record_error("upstream")
+                    LOG.error("Upstream passthrough error: %s", e)
+                    self._send_json(502, {"error": str(e)})
                 return
 
-            # Guarantee previous-write -> next-read ordering before checking active memories
-            # (placed after passthrough guard so tool-result turns never stall on async Write-FOK).
+            # Previous-write -> next-read ordering barrier
             state.wait_for_pending_writes()
             with state.write_lock:
                 has_mem = state.store.has_active_memories(ctx)
 
-            # Stage D.2 / Stage H Single-Pass Unified On-GPU Read+Write+Skill Probe
             skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
-            use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and skill_hdr not in SKILL_SLOTS)
-            probe_payload = dict(base_payload)
-            probe_payload["fok_prefill"] = PF_MM
-            if use_gpu_skill_gate:
-                probe_payload["fok_ctrl"] = state.ctrl_rw_skill if has_mem else state.ctrl_write_only_skill
-            else:
-                probe_payload["fok_ctrl"] = state.ctrl_rw if has_mem else state.ctrl_write_only
-
-            t0 = time.perf_counter()
-            prebuf: list[bytes] = []
-            sig_tok, did_read, did_write, routed_cat = None, False, False, None
-            gpu_skill: tuple[str, int, float] | None = None
+            explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
+            use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and explicit_skill is None and skill_hdr != "memory")
 
             try:
-                resp1 = state.open_upstream(probe_payload)
-            except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8", "ignore")
-                LOG.error("Upstream %d on keys=%s roles=%s body=%s", e.code, sorted(probe_payload.keys()), [m.get("role") for m in messages], err_body[:500])
-                self._send_json(e.code, {"error": err_body})
-                return
-            try:
-                for raw_line in resp1:
-                    prebuf.append(raw_line)
-                    s = raw_line.decode("utf-8", "ignore").strip()
-                    if not s.startswith("data:"):
-                        continue
-                    ds = s[5:].strip()
-                    if ds == "[DONE]":
-                        break
-                    obj = json.loads(ds)
-                    ch = (obj.get("choices") or [None])[0]
-                    if not ch:
-                        continue
-                    d = ch.get("delta") or {}
-                    has_tok = bool(d.get("reasoning_content") or d.get("content") or d.get("tool_calls"))
-                    if has_tok:
-                        sig_tok, did_read, did_write, routed_cat = inspect_delta_signal(d)
-                        if not did_read and not did_write and use_gpu_skill_gate:
-                            gpu_skill = inspect_skill_token(d)
-                        break
-
-                sig_ms = (time.perf_counter() - t0) * 1000.0
-                LOG.info(
-                    "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s (%.1f ms, has_mem=%s, q=%r)",
-                    sig_tok, int(did_read), int(did_write), routed_cat,
-                    gpu_skill[0] if gpu_skill else None, sig_ms, has_mem, user_text[:60],
+                probe = state.backend.probe_turn(
+                    base_payload,
+                    has_memories=has_mem,
+                    enable_skill_gate=use_gpu_skill_gate,
+                    manifest=state.manifest,
                 )
+            except UpstreamHTTPError as e:
+                state.telemetry.record_error("upstream")
+                LOG.error("Upstream %d on keys=%s roles=%s body=%s", e.status_code, sorted(base_payload.keys()), [m.get("role") for m in messages], e.body[:500])
+                self._send_json(e.status_code, {"error": e.body})
+                return
+            except Exception as e:
+                state.telemetry.record_error("upstream")
+                LOG.error("Upstream probe failed: %s", e)
+                self._send_json(502, {"error": str(e)})
+                return
 
-                # Quadrant (0, 0): On-GPU Pass-0 Skill Gate (Stage H) or explicit X-Fok-Skill header override
-                if not did_read and not did_write:
-                    chosen_skill: tuple[str, int, float] | None = None
-                    source = "pass0_gpu"
-                    if skill_hdr in SKILL_SLOTS and skill_hdr != "memory":
-                        s_id, s_sc = SKILL_SLOTS[skill_hdr]
-                        chosen_skill = (skill_hdr, s_id, s_sc)
-                        source = "header"
-                    elif gpu_skill is not None:
-                        chosen_skill = gpu_skill
+            sig = probe.signal
+            did_read = sig.did_read
+            did_write = sig.did_write
+            routed_cat = sig.routed_category
+            gpu_skill = sig.skill
+            sig_ms = sig.latency_ms
 
-                    if chosen_skill is not None:
-                        s_name, s_id, s_sc = chosen_skill
-                        resp1.close()
-                        skill_payload = dict(base_payload)
-                        skill_payload["fok_ctrl"] = pack_adapter_ctrl(s_sc, slot=s_id)
-                        t_rep = time.perf_counter()
-                        with state.open_upstream(skill_payload) as resp_sk:
+            chosen_skill: SkillSlotSpec | None = None
+            skill_source = "pass0_gpu"
+            if not did_read and not did_write:
+                if explicit_skill is not None:
+                    chosen_skill = explicit_skill
+                    skill_source = "header"
+                elif gpu_skill is not None:
+                    chosen_skill = gpu_skill
+
+            state.telemetry.record_probe(sig.quadrant, sig_ms, chosen_skill.name if chosen_skill else None)
+            LOG.info(
+                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s (%.1f ms, has_mem=%s, q=%r)",
+                sig.raw_token, int(did_read), int(did_write), routed_cat,
+                chosen_skill.name if chosen_skill else None, sig_ms, has_mem, user_text[:60],
+            )
+
+            # Quadrant (0, 0): Native/Replayed Skill Dispatch OR Zero-Copy Silent Passthrough
+            if not did_read and not did_write:
+                if chosen_skill is not None and not (sig.skill_applied_in_pass and skill_source == "pass0_gpu"):
+                    probe.close()
+                    t_rep = time.perf_counter()
+                    try:
+                        with state.backend.open_adapter_replay(
+                            base_payload,
+                            slot=chosen_skill.slot,
+                            scale=chosen_skill.scale,
+                        ) as resp_sk:
                             LOG.info(
                                 "FOK Skill Dispatch (%s): skill=%s slot=%d scale=%.2f (probe=%.1f ms, open=%.1f ms, q=%r)",
-                                source, s_name, s_id, s_sc, sig_ms, (time.perf_counter() - t_rep) * 1000.0, user_text[:60],
+                                skill_source, chosen_skill.name, chosen_skill.slot, chosen_skill.scale,
+                                sig_ms, (time.perf_counter() - t_rep) * 1000.0, user_text[:60],
                             )
                             if want_stream:
                                 self._stream_passthrough(resp_sk)
                             else:
                                 self._send_json(200, self._collect_non_stream(resp_sk))
-                        return
-
-                    clean_prebuf = strip_leading_thinking_tag(prebuf)
-                    if want_stream:
-                        self._stream_passthrough(resp1, prebuffered=clean_prebuf)
-                    else:
-                        # Reconstruct from clean_prebuf + remaining stream
-                        def _iter_all():
-                            yield from clean_prebuf
-                            yield from resp1
-                        self._send_json(200, self._collect_non_stream(_iter_all()))
+                    except UpstreamHTTPError as e:
+                        state.telemetry.record_error("upstream")
+                        self._send_json(e.status_code, {"error": e.body})
+                    except Exception as e:
+                        state.telemetry.record_error("upstream")
+                        self._send_json(502, {"error": str(e)})
                     return
-            finally:
-                if did_read or did_write:
-                    resp1.close()
 
-            # Build replay payload for (1,0), (0,1), or (1,1) — enable Stage E FOK-Gated Post-Coda Adapter (magic=0x7)!
-            replay_payload = dict(base_payload)
-            replay_payload["fok_ctrl"] = state.ctrl_adapter
+                # Either pure (0,0) OR backend already applied the skill cartridge in-pass (zero replay!)
+                if want_stream:
+                    self._stream_passthrough(probe.stream, prebuffered=probe.prebuffered_sse)
+                else:
+                    try:
+                        def _iter_all():
+                            yield from probe.prebuffered_sse
+                            yield from probe.stream
+                        self._send_json(200, self._collect_non_stream(_iter_all()))
+                    finally:
+                        probe.close()
+                return
+
+            # Close token-0 probe stream immediately for (1,0), (0,1), or (1,1)
+            probe.close()
+
             if did_read:
                 qres = state.store.query_by_category(routed_cat or "project_state", user_text, ctx)
                 LOG.info("Read-FOK surfaced %d/%d memories: %s", qres["n_surfaced"], qres["n_total_active"], [m["id"] for m in qres["memories"]])
                 write_note = " Durable updates/deletions from this turn are being saved automatically." if did_write else ""
-                replay_payload["fok_prefill"] = (
+                fok_prefill = (
                     f"<|message_model|><|content_thinking|>\n"
                     f"[Relevant user memories inserted: {json.dumps(qres)}]\n"
                     f"Use these memories where relevant,{write_note} think briefly, and answer the user directly.\n"
                 )
             else:
-                replay_payload["fok_prefill"] = (
+                fok_prefill = (
                     "<|message_model|><|content_thinking|>\n"
                     "[Persistent memory note: durable facts from this turn are being saved automatically in the background.]\n"
                     "Acknowledge concisely without claiming you lack persistent memory.\n"
                 )
 
-            # Register pending write BEFORE streaming the reply so any immediate follow-up turn waits for commit!
             if did_write:
                 state.begin_pending_write()
 
             inline_buf = ""
             write_dispatched = False
             try:
-                with state.open_upstream(replay_payload) as resp2:
+                with state.backend.open_adapter_replay(
+                    base_payload,
+                    slot=state.memory_slot_id,
+                    scale=state.memory_slot_scale,
+                    fok_prefill=fok_prefill,
+                ) as resp2:
                     if want_stream:
                         if not did_write:
                             self._stream_passthrough(resp2)
                         else:
-                            # Stream while capturing & stripping `<memory_op>...</memory_op>` from reasoning or content
                             self.send_response(200)
+                            self._send_cors_headers()
                             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                             self.send_header("Cache-Control", "no-cache")
                             self.send_header("Connection", "close")
@@ -863,8 +1178,8 @@ def make_handler(state: FOKProxyState):
                                     elif not drop_chunk or d:
                                         self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
                                         self.wfile.flush()
-                            except BrokenPipeError:
-                                pass
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                state.telemetry.record_error("disconnect")
                     else:
                         out_obj = self._collect_non_stream(resp2)
                         msg = (out_obj.get("choices") or [{}])[0].get("message") or {}
@@ -875,7 +1190,6 @@ def make_handler(state: FOKProxyState):
                                     msg[fld] = re.sub(r"\s*<memory_op>.*?</memory_op>\s*", "", msg[fld], flags=re.DOTALL).strip()
                         self._send_json(200, out_obj)
 
-                # Inline `<memory_op>` fast commit (<5 ms!) with automatic fallback to non-daemon extractor
                 if did_write:
                     m_op = re.search(r"<memory_op>(.*?)</memory_op>", inline_buf, flags=re.DOTALL)
                     if m_op:
@@ -890,6 +1204,9 @@ def make_handler(state: FOKProxyState):
                     write_ctx = build_write_context(norm_msgs)
                     state.start_background_extractor(write_ctx, ctx, write_meta)
                     write_dispatched = True
+            except UpstreamHTTPError as e:
+                state.telemetry.record_error("upstream")
+                self._send_json(e.status_code, {"error": e.body})
             finally:
                 if did_write and not write_dispatched:
                     state.end_pending_write()
@@ -897,53 +1214,113 @@ def make_handler(state: FOKProxyState):
     return Handler
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Looped FOK OpenAI-Compatible Memory Proxy")
+def build_proxy_parser(ap: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    if ap is None:
+        ap = argparse.ArgumentParser(description="Looped FOK OpenAI-Compatible Memory Proxy")
+    ap.add_argument("--config", default=None, help="Optional JSON/TOML serve configuration file")
+    ap.add_argument("--backend", default="loom", choices=["loom", "mlx", "llamacpp"], help="Inference backend (default: loom)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8190)
     ap.add_argument("--upstream", default="http://127.0.0.1:8189")
-    ap.add_argument("--model", default="inkling-stage-e", help="Upstream Loom model id")
+    ap.add_argument("--model", default="inkling-stage-e", help="Upstream model id")
     ap.add_argument("--public-model", default="inkling-fok-memory", help="Public OpenAI model id")
     ap.add_argument("--store", default=str(Path.home() / ".local/share/looped-fok/memories.db"))
+    ap.add_argument("--bank-manifest", default=None, help="Path to JSON/TOML bank manifest (slots + optional SHA-256 artifacts)")
+    ap.add_argument("--verify-artifacts", action="store_true", help="Fail closed at startup if any manifest artifact SHA-256 fails")
     ap.add_argument("--top-k", type=int, default=8, help="Max memories surfaced per Read-FOK turn (SQLite backend)")
     ap.add_argument("--write-top-k", type=int, default=12, help="Max candidate memories shown to Write-FOK extractor")
     ap.add_argument("--default-temperature", type=float, default=None, help="Fallback temperature when client omits it")
     ap.add_argument("--default-top-p", type=float, default=None, help="Fallback top_p when client omits it")
-    ap.add_argument("--enable-skills", action="store_true", help="Enable Multi-Slot Skill Dispatch (Slot 1 Rust, Slot 2 Three.js, Slot 3 Z3)")
+    ap.add_argument("--enable-skills", action="store_true", help="Enable Multi-Slot Skill Dispatch")
     ap.add_argument("--reader", choices=["mlp", "lin"], default="mlp")
+    ap.add_argument("--api-key", default=None, help="Optional Bearer API key (or set LOOPED_FOK_API_KEY)")
+    ap.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header")
     ap.add_argument("--log-level", default="INFO")
-    args = ap.parse_args()
+    return ap
 
-    logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), format="%(asctime)s [%(levelname)s] %(message)s")
-    state = FOKProxyState(
-        args.upstream,
-        args.model,
-        args.public_model,
-        args.store,
-        reader=args.reader,
-        top_k=args.top_k,
-        write_top_k=args.write_top_k,
-        default_temperature=args.default_temperature,
-        default_top_p=args.default_top_p,
-        enable_skills=args.enable_skills,
+
+def run_proxy_from_args(args: argparse.Namespace) -> None:
+    cfg: dict[str, Any] = {}
+    if getattr(args, "config", None):
+        cfg = load_config_file(args.config)
+
+    def _opt(name: str, default: Any = None) -> Any:
+        val = getattr(args, name, None)
+        if val is not None and val != default:
+            return val
+        return cfg.get(name, val if val is not None else default)
+
+    log_level = str(_opt("log_level", "INFO")).upper()
+    logging.basicConfig(level=getattr(logging, log_level, logging.INFO), format="%(asctime)s [%(levelname)s] %(message)s")
+
+    manifest_path = _opt("bank_manifest", None)
+    manifest = BankManifest.from_file(manifest_path) if manifest_path else BankManifest.default()
+    if getattr(args, "verify_artifacts", False) or cfg.get("verify_artifacts", False):
+        base_dir = Path(manifest_path).parent if manifest_path else Path.cwd()
+        verified = manifest.verify_artifacts(base_dir=base_dir)
+        LOG.info("Verified %d sidecar artifact(s) from manifest %s", len(verified), manifest.name)
+
+    backend_kind = str(_opt("backend", "loom"))
+    upstream = str(_opt("upstream", "http://127.0.0.1:8189"))
+    model = str(_opt("model", "inkling-stage-e"))
+    reader = str(_opt("reader", "mlp"))
+    backend = create_backend(
+        backend_kind,
+        base_url=upstream,
+        model=model,
+        alpha=manifest.alpha,
+        reader=reader,
+        scope=manifest.scope,
     )
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+
+    api_key = _opt("api_key", None) or os.environ.get("LOOPED_FOK_API_KEY") or None
+    state = FOKProxyState(
+        upstream,
+        model,
+        str(_opt("public_model", "inkling-fok-memory")),
+        str(_opt("store", str(Path.home() / ".local/share/looped-fok/memories.db"))),
+        alpha=manifest.alpha,
+        reader=reader,
+        top_k=int(_opt("top_k", 8)),
+        write_top_k=int(_opt("write_top_k", 12)),
+        default_temperature=_opt("default_temperature", None),
+        default_top_p=_opt("default_top_p", None),
+        enable_skills=bool(getattr(args, "enable_skills", False) or cfg.get("enable_skills", False)),
+        backend=backend,
+        manifest=manifest,
+        api_key=api_key,
+        cors_origin=_opt("cors_origin", None),
+    )
+
+    host = str(_opt("host", "127.0.0.1"))
+    port = int(_opt("port", 8190))
+    srv = ThreadingHTTPServer((host, port), make_handler(state))
 
     def _graceful_stop(signum, _frame) -> None:
         LOG.info("Received signal %d — shutting down HTTP server and draining pending writes...", signum)
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _graceful_stop)
-    signal.signal(signal.SIGTERM, _graceful_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _graceful_stop)
 
-    LOG.info("Looped FOK proxy listening on http://%s:%d -> %s (model=%s, store=%s, active=%d)",
-             args.host, args.port, args.upstream, args.model, args.store, len(state.store.all_active_unfiltered()))
+    LOG.info(
+        "Looped FOK proxy listening on http://%s:%d -> %s [%s] (model=%s, store=%s, active=%d, skills=%s)",
+        host, port, upstream, backend.capabilities().name, model, state.store_path,
+        len(state.store.all_active_unfiltered()), state.manifest.skill_names() if state.enable_skills else "off",
+    )
     try:
         srv.serve_forever()
     finally:
-        state.drain_pending_writes()
+        state.close()
         srv.server_close()
         LOG.info("Looped FOK proxy stopped cleanly.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = build_proxy_parser()
+    args = ap.parse_args(argv)
+    run_proxy_from_args(args)
 
 
 if __name__ == "__main__":

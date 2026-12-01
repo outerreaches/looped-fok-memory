@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""
+Contract & Hardening Tests for `BankManifest`, `FOKBackend` (Loom + Native-Skill MLX-style),
+Hardened Proxy APIs (multimodal, CRUD, history, stats, auth, chunked bodies), Store JSONL
+portability, CLI (`looped-fok`), and Cross-Backend Parity Runner.
+"""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import redirect_stdout
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from looped_fok import (
+    BackendCapabilities,
+    BankManifest,
+    FOKBackend,
+    FOKSignal,
+    GeneralMemoryStore,
+    MemoryItem,
+    SQLiteMemoryStore,
+    ScopePolicyFilter,
+    SkillSlotSpec,
+)
+from looped_fok.backends import ListByteStream, ProbeStreamResult, create_backend
+from looped_fok.cli import main as cli_main
+from looped_fok.manifest import SidecarArtifact, sha256_file
+from looped_fok.parity import run_parity_suite
+from looped_fok.proxy import FOKProxyState, make_handler, normalize_loom_payload
+
+from test_proxy_integration import MockLoomUpstream
+
+
+def _sse_lines(deltas: list[dict[str, Any]]) -> list[bytes]:
+    out: list[bytes] = []
+    for d in deltas:
+        chunk = {
+            "id": "native-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "native-mlx",
+            "choices": [{"index": 0, "delta": d, "finish_reason": None}],
+        }
+        out.append(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+    out.append(b"data: [DONE]\n\n")
+    return out
+
+
+class MockNativeSkillBackend(FOKBackend):
+    """Simulates Phase 2 `MLXBackend`: Pass-0 activates Skill Slot 1..3 in-pass (0 replay!)."""
+
+    def __init__(self) -> None:
+        self.probe_calls: list[dict[str, Any]] = []
+        self.replay_calls: list[dict[str, Any]] = []
+        self.passthrough_calls: list[dict[str, Any]] = []
+
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            name="mlx-mock",
+            supports_native_skill_activation=True,
+            supports_sentinel_protocol=False,
+            supports_multimodal=True,
+            supports_prefix_cache=True,
+        )
+
+    def health(self, timeout: float = 5.0) -> dict[str, Any]:
+        return {"ok": True, "backend": "mlx-mock", "latency_ms": 0.1}
+
+    def open_passthrough(self, payload: dict[str, Any]) -> ListByteStream:
+        self.passthrough_calls.append(payload)
+        return ListByteStream(_sse_lines([{"content": "passthrough ok"}]))
+
+    def probe_turn(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        has_memories: bool,
+        enable_skill_gate: bool,
+        manifest: BankManifest,
+    ) -> ProbeStreamResult:
+        self.probe_calls.append({"payload": base_payload, "has_memories": has_memories, "enable_skill_gate": enable_skill_gate})
+        skill = manifest.skill_by_name("rust") if enable_skill_gate else None
+        lines = _sse_lines([{"content": "pub fn zero_replay() -> i32 { 42 }"}])
+        sig = FOKSignal(
+            did_read=False,
+            did_write=False,
+            routed_category=None,
+            skill=skill,
+            skill_applied_in_pass=(skill is not None),
+            raw_token=None,
+            latency_ms=1.2,
+        )
+        return ProbeStreamResult(signal=sig, prebuffered_sse=lines[:1], stream=ListByteStream(lines[1:]))
+
+    def open_adapter_replay(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        slot: int,
+        scale: float = 1.0,
+        fok_prefill: str | None = None,
+    ) -> ListByteStream:
+        self.replay_calls.append({"payload": base_payload, "slot": slot, "scale": scale, "fok_prefill": fok_prefill})
+        return ListByteStream(_sse_lines([{"content": f"replayed slot={slot} scale={scale}"}]))
+
+    def run_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"choices": [{"message": {"role": "assistant", "content": "[]"}}]}
+
+
+class TestManifestAndBackends(unittest.TestCase):
+    def test_manifest_json_and_sha256_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            art = td_p / "sidecar.gguf"
+            art.write_bytes(b"GGUF-test-payload")
+            good_hash = sha256_file(art)
+
+            m = BankManifest(
+                name="custom-2slot",
+                slots={
+                    "memory": SkillSlotSpec("memory", slot=0, scale=1.0),
+                    "hip": SkillSlotSpec("hip", slot=1, scale=0.9, sentinel_token="<|unused_200025|>"),
+                },
+                artifacts=[SidecarArtifact(path="sidecar.gguf", sha256=good_hash, role="hip_slot")],
+            )
+            mp = td_p / "bank.json"
+            mp.write_text(json.dumps(m.to_dict()), encoding="utf-8")
+
+            loaded = BankManifest.from_file(mp)
+            self.assertEqual(loaded.skill_names(), ["hip"])
+            self.assertEqual(loaded.skill_tokens()["<|unused_200025|>"].scale, 0.9)
+            verified = loaded.verify_artifacts(base_dir=td_p)
+            self.assertEqual(len(verified), 1)
+            self.assertEqual(verified[0]["status"], "ok")
+
+            # Corrupt file -> MUST fail closed!
+            art.write_bytes(b"TAMPERED")
+            with self.assertRaises(ValueError):
+                loaded.verify_artifacts(base_dir=td_p)
+
+            # Missing file -> MUST fail closed!
+            art.unlink()
+            with self.assertRaises(FileNotFoundError):
+                loaded.verify_artifacts(base_dir=td_p)
+
+    def test_backend_factory_stubs_and_native_skill_zero_replay(self) -> None:
+        with self.assertRaises(NotImplementedError):
+            create_backend("mlx")
+        with self.assertRaises(NotImplementedError):
+            create_backend("llamacpp")
+        with self.assertRaises(ValueError):
+            create_backend("bogus")
+
+        with tempfile.TemporaryDirectory() as td:
+            backend = MockNativeSkillBackend()
+            state = FOKProxyState(
+                "http://127.0.0.1:1",
+                "native-mlx",
+                "inkling-fok-memory",
+                Path(td) / "mem.db",
+                enable_skills=True,
+                backend=backend,
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. Native in-pass skill hit: MUST stream with 0 replay calls!
+                req = urllib.request.Request(
+                    f"{url}/v1/chat/completions",
+                    data=json.dumps({"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Write Rust"}], "stream": False}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    obj = json.loads(resp.read().decode())
+                self.assertIn("zero_replay", obj["choices"][0]["message"]["content"])
+                self.assertEqual(len(backend.probe_calls), 1)
+                self.assertEqual(len(backend.replay_calls), 0)
+
+                # 2. Explicit X-Fok-Skill: z3 header still forces Slot 3 replay cleanly
+                req2 = urllib.request.Request(
+                    f"{url}/v1/chat/completions",
+                    data=json.dumps({"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Solve"}], "stream": False}).encode(),
+                    headers={"Content-Type": "application/json", "X-Fok-Skill": "z3"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=10) as resp2:
+                    obj2 = json.loads(resp2.read().decode())
+                self.assertIn("replayed slot=3", obj2["choices"][0]["message"]["content"])
+                self.assertEqual(len(backend.replay_calls), 1)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+
+
+class TestHardenedProxyAndCLI(unittest.TestCase):
+    def test_multimodal_image_parts_preserved(self) -> None:
+        mm_content = [
+            {"type": "text", "text": "What is in this diagram?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        ]
+        norm, is_aux = normalize_loom_payload(
+            {"messages": [{"role": "user", "content": mm_content}]},
+            "inkling-stage-e",
+        )
+        self.assertFalse(is_aux)
+        self.assertIsInstance(norm["messages"][0]["content"], list)
+        self.assertEqual(norm["messages"][0]["content"][1]["type"], "image_url")
+
+        # Pure-text lists still flatten to string for Loom text compatibility
+        text_list = [{"type": "text", "text": "Hello"}, {"type": "text", "text": "World"}]
+        norm_txt, _ = normalize_loom_payload({"messages": [{"role": "user", "content": text_list}]}, "inkling-stage-e")
+        self.assertEqual(norm_txt["messages"][0]["content"], "Hello\nWorld")
+
+    def test_crud_history_auth_stats_chunked_and_store_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "mem.db"
+            mock = MockLoomUpstream()
+            state = FOKProxyState(
+                mock.url, "inkling-stage-e", "inkling-fok-memory", db_path,
+                api_key="secret-token", cors_origin="*",
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            port = srv.server_address[1]
+            url = f"http://127.0.0.1:{port}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. Missing Bearer token -> 401; /health stays open without leaking store_path
+                with self.assertRaises(urllib.error.HTTPError) as e401:
+                    urllib.request.urlopen(f"{url}/fok/memories", timeout=5)
+                self.assertEqual(e401.exception.code, 401)
+
+                with urllib.request.urlopen(f"{url}/health", timeout=5) as rh:
+                    h = json.loads(rh.read().decode())
+                self.assertEqual(h["status"], "ok")
+                self.assertNotIn("store_path", h)
+
+                auth = {"Authorization": "Bearer secret-token", "Content-Type": "application/json", "X-FOK-Scope": "proj:a"}
+
+                # 2. POST /fok/memories -> 201 Created
+                req_post = urllib.request.Request(
+                    f"{url}/fok/memories",
+                    data=json.dumps({"category": "project_state", "key": "db", "value": "DuckDB 1.2", "tags": ["duckdb"]}).encode(),
+                    headers=auth,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_post, timeout=5) as rp:
+                    self.assertEqual(rp.status, 201)
+                    created = json.loads(rp.read().decode())["created"]
+                mid = created["id"]
+
+                # 3. Cross-scope PATCH -> 403 Forbidden
+                req_bad_patch = urllib.request.Request(
+                    f"{url}/fok/memories/{mid}",
+                    data=json.dumps({"value": "Hacked"}).encode(),
+                    headers={**auth, "X-FOK-Scope": "proj:b"},
+                    method="PATCH",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as e403:
+                    urllib.request.urlopen(req_bad_patch, timeout=5)
+                self.assertEqual(e403.exception.code, 403)
+
+                # 4. Same-scope PATCH -> 200 (version 2) + history shows v1 superseded -> v2 active
+                req_patch = urllib.request.Request(
+                    f"{url}/fok/memories/{mid}",
+                    data=json.dumps({"value": "ClickHouse Local"}).encode(),
+                    headers=auth,
+                    method="PATCH",
+                )
+                with urllib.request.urlopen(req_patch, timeout=5) as rpu:
+                    upd = json.loads(rpu.read().decode())["updated"]
+                self.assertEqual(upd["version"], 2)
+
+                req_hist = urllib.request.Request(f"{url}/fok/memories/{upd['id']}/history", headers={"Authorization": "Bearer secret-token"})
+                with urllib.request.urlopen(req_hist, timeout=5) as rhi:
+                    hist = json.loads(rhi.read().decode())["history"]
+                self.assertEqual([(x["version"], x["status"]) for x in hist], [(1, "superseded"), (2, "active")])
+
+                # 5. Chunked Transfer-Encoding POST /v1/chat/completions
+                mock.enqueue({"deltas": [{"content": "Chunked ok!"}]})
+                payload_bytes = json.dumps({
+                    "model": "inkling-fok-memory",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": False,
+                }).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.putrequest("POST", "/v1/chat/completions")
+                conn.putheader("Authorization", "Bearer secret-token")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Transfer-Encoding", "chunked")
+                conn.endheaders()
+                half = len(payload_bytes) // 2
+                for part in (payload_bytes[:half], payload_bytes[half:]):
+                    conn.send(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                conn.send(b"0\r\n\r\n")
+                c_resp = conn.getresponse()
+                c_body = json.loads(c_resp.read().decode())
+                conn.close()
+                self.assertEqual(c_resp.status, 200)
+                self.assertEqual(c_body["choices"][0]["message"]["content"], "Chunked ok!")
+
+                # 6. GET /fok/stats reports telemetry
+                req_st = urllib.request.Request(f"{url}/fok/stats", headers={"Authorization": "Bearer secret-token"})
+                with urllib.request.urlopen(req_st, timeout=5) as rst:
+                    st = json.loads(rst.read().decode())
+                self.assertEqual(st["engine"]["name"], "loom")
+                self.assertEqual(st["telemetry"]["quadrants"]["(0,0)"], 1)
+
+                # 7. CLI export / import / search / history round-trip on SQLite store
+                jsonl_path = Path(td) / "export.jsonl"
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc1 = cli_main(["mem", "--store", str(db_path), "export", str(jsonl_path)])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(json.loads(buf.getvalue())["exported"], 1)
+
+                db2_path = Path(td) / "imported.db"
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = cli_main(["mem", "--store", str(db2_path), "import", str(jsonl_path)])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(json.loads(buf2.getvalue())["imported"], 1)
+
+                buf3 = io.StringIO()
+                with redirect_stdout(buf3):
+                    rc3 = cli_main(["mem", "--store", str(db2_path), "search", "ClickHouse"])
+                self.assertEqual(rc3, 0)
+                self.assertEqual(json.loads(buf3.getvalue())["count"], 1)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+                mock.close()
+
+    def test_parity_suite_end_to_end_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock = MockLoomUpstream()
+
+            # Add GET /readyz to MockLoomUpstream dynamically for deep health check
+            orig_handler_cls = mock.server.RequestHandlerClass
+            def _do_get(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "15")
+                self.end_headers()
+                self.wfile.write(b'{"ready": true}')
+            orig_handler_cls.do_GET = _do_get
+
+            state = FOKProxyState(
+                mock.url, "inkling-stage-e", "inkling-fok-memory",
+                Path(td) / "parity.db", enable_skills=True,
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # Script all 7 parity checks:
+                # 2. (0,0) silent
+                mock.enqueue({"deltas": [{"content": "FIN closes gracefully; RST aborts immediately."}]})
+                # 3. (0,1) write + inline memory_op
+                mock.enqueue({"deltas": [{"reasoning_content": "<|unused_200016|>"}]})
+                mock.enqueue({"deltas": [
+                    {"reasoning_content": '<memory_op>[{"op":"add","category":"project_state","key":"orbital_kestrel","value":"Rust 1.84 + DuckDB 1.2 on port 9417, never Docker","tags":["orbital-kestrel","rust","duckdb","9417"]}]</memory_op>'},
+                    {"content": "Saved orbital-kestrel."},
+                ]})
+                # 4. (1,0) recall
+                mock.enqueue({"deltas": [{"reasoning_content": "<|unused_200012|>"}]})
+                mock.enqueue({"deltas": [{"content": "orbital-kestrel uses Rust 1.84, DuckDB 1.2, and port 9417."}]})
+                # 5. isolation in disjoint scope (0,0)
+                mock.enqueue({"deltas": [{"content": "I do not have any record of orbital-kestrel."}]})
+                # 6. (1,1) update + recall
+                mock.enqueue({"deltas": [{"reasoning_content": "<|unused_200019|>"}]})
+                mock.enqueue({"deltas": [
+                    {"reasoning_content": '<memory_op>[{"op":"update","target_id":"m_01","category":"project_state","key":"orbital_kestrel","value":"Rust 1.84 + DuckDB 1.2 on port 9522","tags":["orbital-kestrel","9522"]}]</memory_op>'},
+                    {"content": "Updated port to 9522."},
+                ]})
+                mock.enqueue({"deltas": [{"reasoning_content": "<|unused_200012|>"}]})
+                mock.enqueue({"deltas": [{"content": "orbital-kestrel now uses port 9522."}]})
+                # 7. Stage H skill routing (Rust -> 200025 + replay) + iron-corrosion hard neg (0,0)
+                mock.enqueue({"deltas": [{"content": "<|unused_200025|>"}]})
+                mock.enqueue({"deltas": [{"content": "pub fn clamp_u8(x: i32) -> u8 { x.clamp(0, 255) as u8 }"}]})
+                mock.enqueue({"deltas": [{"content": "Iron oxidizes into hydrated iron(III) oxide."}]})
+
+                rep = run_parity_suite(url, check_skills=True)
+                self.assertTrue(rep["passed"], json.dumps(rep, indent=2))
+                self.assertEqual(rep["passed_count"], 7)
+                # Temporary parity scopes must be completely cleaned up!
+                self.assertEqual(state.store.count_active(), 0)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+                mock.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

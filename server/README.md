@@ -67,7 +67,8 @@ loom-serve \
   --model=/path/to/deploy_multislot_prod.json
 
 # 2. Start the OpenAI-compatible Looped FOK proxy on loopback :8190
-python3 -m looped_fok.proxy \
+looped-fok serve \
+  --backend loom \
   --host 127.0.0.1 --port 8190 \
   --upstream http://127.0.0.1:8189 \
   --model inkling-stage-e \
@@ -77,7 +78,11 @@ python3 -m looped_fok.proxy \
   --default-temperature 1.0 --default-top-p 1.0 \
   --enable-skills
 
-# 3. Verify Write -> Ephemeral -> Cross-Session Recall (e.g. via dsh headless)
+# 3. Qualify the deployment with doctor + isolated cross-backend parity checks
+looped-fok doctor --url http://127.0.0.1:8190
+looped-fok parity --url http://127.0.0.1:8190 --enable-skills
+
+# 4. Verify Write -> Ephemeral -> Cross-Session Recall (e.g. via dsh headless)
 dsh --profile headless --patch examples/fok-dsh.patch.yml \
   "Remember for my project nova-edge: Go 1.23 with Podman rootless (never Docker), tests use -tags=unit against 127.0.0.1:9091."
 dsh --profile headless --patch examples/fok-dsh.patch.yml \

@@ -1,0 +1,21 @@
+[Unit]
+Description=Looped FOK OpenAI-Compatible Memory Proxy (port 8190)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/looped-fok serve \
+  --backend loom \
+  --host 127.0.0.1 --port 8190 \
+  --upstream http://127.0.0.1:8189 \
+  --model inkling-stage-e \
+  --public-model inkling-fok-memory \
+  --store %h/.local/share/looped-fok/memories.db \
+  --top-k 8 --write-top-k 12 \
+  --default-temperature 1.0 --default-top-p 1.0 \
+  --enable-skills
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

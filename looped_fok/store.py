@@ -162,6 +162,80 @@ class GeneralMemoryStore:
         self._items[item_id].status = "deleted"
         self._maybe_save()
 
+    def get(self, item_id: str) -> MemoryItem | None:
+        it = self._items.get(item_id)
+        return copy.deepcopy(it) if it is not None else None
+
+    def history(self, item_id_or_key: str) -> list[MemoryItem]:
+        """Return full lineage (active, superseded, deleted) for an item_id or key."""
+        if item_id_or_key in self._items:
+            chain: list[MemoryItem] = []
+            cur: MemoryItem | None = self._items[item_id_or_key]
+            seen: set[str] = set()
+            while cur is not None and cur.item_id not in seen:
+                chain.append(copy.deepcopy(cur))
+                seen.add(cur.item_id)
+                cur = self._items.get(cur.supersedes) if cur.supersedes else None
+            # Also include any newer items that supersede this id
+            head = item_id_or_key
+            while True:
+                nxt = next((it for it in self._items.values() if it.supersedes == head and it.item_id not in seen), None)
+                if nxt is None:
+                    break
+                chain.insert(0, copy.deepcopy(nxt))
+                seen.add(nxt.item_id)
+                head = nxt.item_id
+            return sorted(chain, key=lambda x: x.version)
+        matches = [copy.deepcopy(it) for it in self._items.values() if it.key == item_id_or_key]
+        return sorted(matches, key=lambda x: (x.version, x.item_id))
+
+    def search(self, query: str, context: dict | None = None, top_k: int = 20) -> list[MemoryItem]:
+        """Lexical substring/token search over active items visible in `context`."""
+        q = query.strip().lower()
+        items = self.active_items(context) if context is not None else self.all_active_unfiltered()
+        if not q:
+            return items[:top_k]
+        toks = [w for w in "".join(c if c.isalnum() else " " for c in q).split() if len(w) >= 2]
+        scored: list[tuple[int, MemoryItem]] = []
+        for it in items:
+            hay = f"{it.key} {it.value} {' '.join(it.tags)} {it.category}".lower()
+            score = (3 if q in hay else 0) + sum(1 for t in toks if t in hay)
+            if score > 0:
+                scored.append((score, it))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [it for _, it in scored[:top_k]]
+
+    def export_jsonl(self, path: str | Path, context: dict | None = None, include_inactive: bool = False) -> int:
+        """Export memories to portable UTF-8 JSONL (one `MemoryItem` per line)."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if include_inactive:
+            items = list(self._items.values())
+        elif context is not None:
+            items = self.active_items(context)
+        else:
+            items = self.all_active_unfiltered()
+        lines = [json.dumps(asdict(it), ensure_ascii=False) for it in items]
+        p.write_text(("\n".join(lines) + ("\n" if lines else "")), encoding="utf-8")
+        return len(lines)
+
+    def import_jsonl(self, path: str | Path) -> int:
+        """Import memories from a portable UTF-8 JSONL file in one atomic batch."""
+        p = Path(path)
+        count = 0
+        with self.batch():
+            for raw in p.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                d = json.loads(line)
+                self.add(MemoryItem(**d))
+                count += 1
+        return count
+
+    def checkpoint(self) -> None:
+        self.save_json()
+
     def all_active_unfiltered(self) -> list[MemoryItem]:
         """Return all active items across scopes (trusted-local admin inspection only)."""
         return [it for it in self._items.values() if it.status == "active"]
