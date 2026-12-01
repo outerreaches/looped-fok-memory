@@ -787,12 +787,17 @@ class MLXBackend(FOKBackend):
         self._cached_prefix_state = _clone_cache_list(cache)
         return cache
 
-    def open_passthrough(self, payload: dict[str, Any]) -> ByteLineStream:
+    def open_passthrough(self, payload: dict[str, Any], *, ephemeral: bool = False) -> ByteLineStream:
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(payload)
-            full_ids = prefix_ids + self._pf_mm_ids
-            cache = self.model.make_cache()
-            logits = self._prefill_chunks(full_ids, cache)
+            if ephemeral:
+                full_ids = prefix_ids + self._pf_mm_ids
+                cache = self.model.make_cache()
+                logits = self._prefill_chunks(full_ids, cache)
+            else:
+                cache = self._prefill_with_snapshot(prefix_ids)
+                logits = self._prefill_chunks(self._pf_mm_ids, cache)
+            prompt_tokens_count = len(prefix_ids) + len(self._pf_mm_ids)
         return _MLXGenerationStream(
             self,
             first_logits=logits,
@@ -805,7 +810,7 @@ class MLXBackend(FOKBackend):
             adapter_slot=None,
             adapter_scale=1.0,
             initial_parser_mode="header",
-            prompt_tokens_count=len(full_ids),
+            prompt_tokens_count=prompt_tokens_count,
         )
 
     def probe_turn(

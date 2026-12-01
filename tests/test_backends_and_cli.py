@@ -78,7 +78,7 @@ class MockNativeSkillBackend(FOKBackend):
     def health(self, timeout: float = 5.0) -> dict[str, Any]:
         return {"ok": True, "backend": "mlx-mock", "latency_ms": 0.1}
 
-    def open_passthrough(self, payload: dict[str, Any]) -> ListByteStream:
+    def open_passthrough(self, payload: dict[str, Any], *, ephemeral: bool = False) -> ListByteStream:
         self.passthrough_calls.append(payload)
         return ListByteStream(_sse_lines([{"content": "passthrough ok"}]))
 
@@ -530,6 +530,137 @@ class TestHardenedProxyAndCLI(unittest.TestCase):
                 state.close()
                 srv.server_close()
                 mock.close()
+
+    def test_loom_checkpoint_rewind_409_retry_400_fallback_and_ephemeral(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+        from looped_fok.backends.loom import LoomBackend, session_id_for_messages
+
+        events: list[tuple[str, str, dict[str, str]]] = []
+        state_box = {"replay_409_once": True, "mismatch_400_once": False}
+
+        class CheckpointMockHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                events.append(("POST", self.path, hdrs))
+                if self.path.startswith("/v1/checkpoints/"):
+                    body = json.dumps({"checkpoint": self.path.rsplit("/", 1)[-1], "position": 1000, "pinned": True}).encode()
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/v1/chat/completions":
+                    req = json.loads(raw.decode("utf-8"))
+                    if hdrs.get("x-loom-checkpoint") and state_box["replay_409_once"]:
+                        state_box["replay_409_once"] = False
+                        err = b'{"error":"session already has an active or queued request"}'
+                        self.send_response(409)
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    if hdrs.get("x-loom-checkpoint") and state_box["mismatch_400_once"]:
+                        state_box["mismatch_400_once"] = False
+                        err = b'{"error":"checkpoint history mismatch"}'
+                        self.send_response(400)
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    if "fok_ctrl" in req and len(req["messages"]) >= 3:
+                        # Trigger Write-FOK (0,1) on turn 2/3 probe
+                        deltas = [{"reasoning_content": "<|unused_200016|>"}] if len(req["messages"]) in (3, 5) else [{"content": "clean-00-tok0"}, {"content": "-tok1"}]
+                    else:
+                        deltas = [{"content": "ok"}]
+                    sse = b"".join(_sse_lines(deltas))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_DELETE(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                events.append(("DELETE", self.path, hdrs))
+                body = b'{"pinned":false}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), CheckpointMockHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        backend = LoomBackend(f"http://127.0.0.1:{srv.server_address[1]}", "inkling-stage-e")
+        manifest = BankManifest.default()
+        try:
+            # Turn 1: establishes session
+            m1 = [{"role": "user", "content": "Hello project"}]
+            sid = session_id_for_messages(m1)
+            self.assertTrue(sid and sid.startswith("fok-"))
+            with backend.open_passthrough({"messages": m1}) as s1:
+                list(s1)
+
+            # Ephemeral aux call must NOT carry X-Loom-Session
+            with backend.open_passthrough({"messages": [{"role": "user", "content": "Make a title"}]}, ephemeral=True) as sa:
+                list(sa)
+            self.assertNotIn("x-loom-session", events[-1][2])
+
+            # Turn 2: probe pins checkpoint, hits W=1, replay hits 409 once -> retries -> rewinds via X-Loom-Checkpoint -> deletes ckpt on close!
+            m2 = m1 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Remember port 9090"}]
+            self.assertEqual(session_id_for_messages(m2), sid)
+            p2 = backend.probe_turn({"messages": m2}, has_memories=False, enable_skill_gate=False, manifest=manifest)
+            self.assertTrue(p2.signal.did_write)
+            p2.close()
+            with backend.open_passthrough({"messages": m2}) as r2:
+                list(r2)
+            pin_posts = [p for m, p, _ in events if m == "POST" and p.startswith("/v1/checkpoints/")]
+            self.assertEqual(len(pin_posts), 1)
+            ckpt_name = pin_posts[0].rsplit("/", 1)[-1]
+            # Verify replay sent X-Loom-Checkpoint twice (409 then 200) and then deleted it
+            ckpt_replays = [h for m, p, h in events if m == "POST" and p == "/v1/chat/completions" and h.get("x-loom-checkpoint") == ckpt_name]
+            self.assertEqual(len(ckpt_replays), 2)
+            dels = [p for m, p, _ in events if m == "DELETE" and p == f"/v1/checkpoints/{ckpt_name}"]
+            self.assertEqual(len(dels), 1)
+
+            # Turn 3: HTTP 400 history-mismatch fallback retries cleanly without X-Loom-Checkpoint!
+            state_box["mismatch_400_once"] = True
+            m3 = m2 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Edited history write"}]
+            p3 = backend.probe_turn({"messages": m3}, has_memories=False, enable_skill_gate=False, manifest=manifest)
+            self.assertTrue(p3.signal.did_write)
+            p3.close()
+            with backend.open_adapter_replay({"messages": m3}, slot=0, scale=1.0) as r3:
+                list(r3)
+            self.assertFalse(state_box["mismatch_400_once"])
+            self.assertEqual(events[-1][0], "POST")
+            self.assertNotIn("x-loom-checkpoint", events[-1][2])
+            self.assertEqual(events[-1][2].get("x-loom-session"), sid)
+
+            # Turn 4: clean (0,0) continuation releases its pinned checkpoint on stream resume!
+            m4 = m3 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Normal question"}]
+            p4 = backend.probe_turn({"messages": m4}, has_memories=False, enable_skill_gate=False, manifest=manifest)
+            self.assertFalse(p4.signal.did_read)
+            self.assertFalse(p4.signal.did_write)
+            rem = list(p4.stream)
+            self.assertTrue(rem)
+            self.assertEqual(len([m for m, p, _ in events if m == "DELETE" and p.startswith("/v1/checkpoints/")]), 3)
+        finally:
+            backend.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

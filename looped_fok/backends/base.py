@@ -120,8 +120,12 @@ class FOKBackend(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def open_passthrough(self, payload: dict[str, Any]) -> ByteLineStream:
-        """Stream a plain turn with FOK completely disabled (tool turns, aux calls, base replies)."""
+    def open_passthrough(self, payload: dict[str, Any], *, ephemeral: bool = False) -> ByteLineStream:
+        """Stream a plain turn with FOK completely disabled (tool turns, aux calls, base replies).
+
+        When ``ephemeral=True`` (e.g. auxiliary title/summary sub-calls), stateful backends must
+        not bind or overwrite a retained conversation session.
+        """
         raise NotImplementedError
 
     @abstractmethod

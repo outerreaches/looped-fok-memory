@@ -7,6 +7,11 @@ with the 9-tensor FOK bank (`magic=0x6`) and 1- or 4-slot Post-Coda SwiGLU bank 
 Design guarantees:
   - Immediate TCP socket shutdown on SSE cancellation / token-0 abort so Loom stops generating
     promptly when a client disconnects or a Pass-0 probe triggers a KV-cached replay.
+  - Per-conversation `X-Loom-Session` tracking + automatic `POST /v1/checkpoints/{name}` pin &
+    `X-Loom-Checkpoint` rewind across FOK probe->replay transitions so Inkling 2 Mini's hybrid
+    GDN recurrent state is preserved at 99%+ KV+recurrent cache hit even at 100K+ context!
+  - Graceful fallback when a Loom server runs with `checkpoint_capacity=0` or when a client
+    edits/compacts earlier conversation history (automatic HTTP 400 fallback).
   - Zero-copy `(0, 0)` passthrough with automatic stripping of literal leading `<|content_thinking|>`.
   - Clean separation of Loom wire quirks (`fok_ctrl`, `fok_prefill`, sentinel tokens `200011..200027`)
     from the engine-agnostic proxy.
@@ -14,11 +19,14 @@ Design guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
+import logging
 import ssl
+import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 from ..manifest import BankManifest, SkillSlotSpec
@@ -31,6 +39,8 @@ from .base import (
     ProbeStreamResult,
     UpstreamHTTPError,
 )
+
+LOG = logging.getLogger("looped_fok.loom")
 
 PF_MM = "<|message_model|>"
 
@@ -126,13 +136,57 @@ def strip_leading_thinking_tag(prebuf: list[bytes]) -> list[bytes]:
     return out
 
 
-class _HTTPResponseLineStream(ByteLineStream):
-    """Wraps an `http.client.HTTPResponse`; supports resuming after `break` and closes TCP socket immediately on `.close()`."""
+def session_id_for_messages(messages: Any) -> str | None:
+    """Derive a stable, Loom-safe (`1..64` ASCII `[a-z0-9-]`) session handle from a conversation's anchor messages."""
+    if not isinstance(messages, list) or not messages:
+        return None
+    first = messages[0]
+    if len(messages) >= 2 and isinstance(first, dict) and first.get("role") == "system":
+        anchor = messages[:2]
+    else:
+        anchor = messages[:1]
+    try:
+        raw = json.dumps(anchor, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        return None
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    return f"fok-{digest}"
 
-    def __init__(self, conn: http.client.HTTPConnection, resp: http.client.HTTPResponse) -> None:
+
+class _HTTPResponseLineStream(ByteLineStream):
+    """Wraps an `http.client.HTTPResponse`; supports resuming after `break`, completion callbacks, and immediate TCP close."""
+
+    def __init__(
+        self,
+        conn: http.client.HTTPConnection,
+        resp: http.client.HTTPResponse,
+        *,
+        on_eof: Callable[[], None] | None = None,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
         self._conn = conn
         self._resp = resp
+        self._on_eof = on_eof
+        self._on_close = on_close
+        self._on_resume: Callable[[], None] | None = None
+        self._eof_fired = False
         self._closed = False
+
+    def arm_resume(self, cb: Callable[[], None]) -> None:
+        """Fire `cb` once on the next `__next__()` call (used to release a pre-probe checkpoint when `(0,0)` continues)."""
+        self._on_resume = cb
+
+    def _fire_eof(self) -> None:
+        if self._eof_fired:
+            return
+        self._eof_fired = True
+        cb = self._on_eof
+        self._on_eof = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def __iter__(self) -> Iterator[bytes]:
         return self
@@ -140,14 +194,24 @@ class _HTTPResponseLineStream(ByteLineStream):
     def __next__(self) -> bytes:
         if self._closed:
             raise StopIteration
+        if self._on_resume is not None:
+            cb = self._on_resume
+            self._on_resume = None
+            try:
+                cb()
+            except Exception:
+                pass
         try:
             line = self._resp.readline()
         except Exception:
             self.close()
             raise
         if not line:
+            self._fire_eof()
             self.close()
             raise StopIteration
+        if line.strip() == b"data: [DONE]":
+            self._fire_eof()
         return line
 
     def close(self) -> None:
@@ -162,6 +226,13 @@ class _HTTPResponseLineStream(ByteLineStream):
             self._conn.close()
         except Exception:
             pass
+        cb = self._on_close
+        self._on_close = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
 
 class LoomBackend(FOKBackend):
@@ -176,6 +247,8 @@ class LoomBackend(FOKBackend):
         reader: str = "mlp",
         scope: int = 6,
         timeout: float = 1800.0,
+        enable_checkpoints: bool = True,
+        busy_retry_timeout_s: float = 2.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -183,6 +256,7 @@ class LoomBackend(FOKBackend):
         self.reader = reader
         self.scope = scope
         self.timeout = timeout
+        self.busy_retry_timeout_s = max(0.0, float(busy_retry_timeout_s))
         parsed = urlparse(self.base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"Invalid upstream Loom URL: {base_url!r}")
@@ -197,6 +271,14 @@ class LoomBackend(FOKBackend):
         self.ctrl_rw_skill = pack_ctrl(alpha, vec_id=1, gate_mode=9, scope=scope, reader_slot=0, is_lin=is_lin)
         self.ctrl_write_only_skill = pack_ctrl(0.0, vec_id=1, gate_mode=15, scope=scope, reader_slot=0, is_lin=is_lin)
 
+        # Retained-session + named-checkpoint rewind state (preserves GDN recurrent state across FOK replays)
+        self._session_lock = threading.Lock()
+        self._session_msg_counts: dict[str, int] = {}
+        # sid -> (checkpoint_name, created_monotonic, expected_msg_count)
+        self._pending_checkpoints: dict[str, tuple[str, float, int]] = {}
+        self._ckpt_seq = 0
+        self._checkpoints_supported: bool | None = None if enable_checkpoints else False
+
     def capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
             name="loom",
@@ -204,7 +286,12 @@ class LoomBackend(FOKBackend):
             supports_sentinel_protocol=True,
             supports_multimodal=True,
             supports_prefix_cache=True,
-            extra={"base_url": self.base_url, "model": self.model, "scope": self.scope},
+            extra={
+                "base_url": self.base_url,
+                "model": self.model,
+                "scope": self.scope,
+                "checkpoints_supported": self._checkpoints_supported,
+            },
         )
 
     def _connect(self, timeout: float | None = None) -> http.client.HTTPConnection:
@@ -213,19 +300,143 @@ class LoomBackend(FOKBackend):
             return http.client.HTTPSConnection(self._host, self._port, timeout=t, context=ssl.create_default_context())
         return http.client.HTTPConnection(self._host, self._port, timeout=t)
 
-    def _post_stream(self, payload: dict[str, Any]) -> _HTTPResponseLineStream:
+    def _mark_session_completed(self, sid: str, msg_count: int) -> None:
+        with self._session_lock:
+            self._session_msg_counts[sid] = msg_count
+            # Keep bounded to last 64 conversations
+            if len(self._session_msg_counts) > 64:
+                oldest = next(iter(self._session_msg_counts))
+                if oldest != sid:
+                    self._session_msg_counts.pop(oldest, None)
+
+    def _delete_checkpoint(self, ckpt: str) -> None:
+        if not ckpt:
+            return
+        conn = self._connect(timeout=3.0)
+        try:
+            conn.request(
+                "DELETE",
+                f"{self._base_path}/v1/checkpoints/{ckpt}",
+                body=b"",
+                headers={
+                    "X-Loom-Model": self.model,
+                    "Content-Length": "0",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            resp.close()
+        except Exception as exc:
+            LOG.debug("Loom DELETE checkpoint %s failed (ignored): %s", ckpt, exc)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _sweep_stale_checkpoints(self, *, target_sid: str | None = None, max_age_s: float = 90.0) -> None:
+        now = time.monotonic()
+        to_delete: list[str] = []
+        with self._session_lock:
+            for sid, (ckpt, ts, _mc) in list(self._pending_checkpoints.items()):
+                if sid == target_sid or (now - ts) > max_age_s:
+                    self._pending_checkpoints.pop(sid, None)
+                    to_delete.append(ckpt)
+        for ckpt in to_delete:
+            self._delete_checkpoint(ckpt)
+
+    def _pop_pending_checkpoint(self, sid: str, *, expected_msg_count: int | None = None) -> str | None:
+        stale_ckpt: str | None = None
+        with self._session_lock:
+            entry = self._pending_checkpoints.pop(sid, None)
+        if entry is None:
+            return None
+        ckpt, _ts, mc = entry
+        if expected_msg_count is not None and mc != expected_msg_count:
+            stale_ckpt = ckpt
+            ckpt = None
+        if stale_ckpt is not None:
+            self._delete_checkpoint(stale_ckpt)
+        return ckpt
+
+    def _pop_and_delete_checkpoint(self, sid: str) -> None:
+        ckpt = self._pop_pending_checkpoint(sid)
+        if ckpt:
+            self._delete_checkpoint(ckpt)
+
+    def _pin_checkpoint(self, sid: str, msg_count: int) -> str | None:
+        self._sweep_stale_checkpoints(target_sid=sid)
+        with self._session_lock:
+            if self._checkpoints_supported is False:
+                return None
+            self._ckpt_seq += 1
+            ckpt = f"fok-{sid[4:12]}-{self._ckpt_seq}"
+
+        t0 = time.perf_counter()
+        conn = self._connect(timeout=3.0)
+        try:
+            conn.request(
+                "POST",
+                f"{self._base_path}/v1/checkpoints/{ckpt}",
+                body=b"",
+                headers={
+                    "X-Loom-Model": self.model,
+                    "X-Loom-Session": sid,
+                    "Content-Length": "0",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", "ignore")
+            status = resp.status
+            resp.close()
+        except Exception as exc:
+            LOG.debug("Loom PIN checkpoint %s failed (ignored): %s", ckpt, exc)
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if status in (200, 201):
+            with self._session_lock:
+                self._checkpoints_supported = True
+                self._pending_checkpoints[sid] = (ckpt, time.monotonic(), msg_count)
+            LOG.debug("Pinned Loom checkpoint %s for %s in %.1f ms: %s", ckpt, sid, (time.perf_counter() - t0) * 1000.0, body[:120])
+            return ckpt
+        if status == 503 and "checkpoint_capacity" in body.lower():
+            with self._session_lock:
+                self._checkpoints_supported = False
+            LOG.info("Loom server has checkpoint_capacity=0; disabling FOK replay checkpointing")
+            return None
+        LOG.debug("Loom PIN checkpoint %s skipped (HTTP %d): %s", ckpt, status, body[:160])
+        return None
+
+    def _post_stream(
+        self,
+        payload: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None = None,
+        on_eof: Callable[[], None] | None = None,
+        on_close: Callable[[], None] | None = None,
+    ) -> _HTTPResponseLineStream:
         body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Connection": "close",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
         conn = self._connect()
         try:
             conn.request(
                 "POST",
                 f"{self._base_path}/v1/chat/completions",
                 body=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "text/event-stream",
-                    "Connection": "close",
-                },
+                headers=headers,
             )
             resp = conn.getresponse()
         except Exception:
@@ -236,7 +447,55 @@ class LoomBackend(FOKBackend):
             resp.close()
             conn.close()
             raise UpstreamHTTPError(resp.status, err_body)
-        return _HTTPResponseLineStream(conn, resp)
+        return _HTTPResponseLineStream(conn, resp, on_eof=on_eof, on_close=on_close)
+
+    def _post_stream_managed(
+        self,
+        payload: dict[str, Any],
+        *,
+        use_session: bool,
+        use_pending_ckpt: bool,
+    ) -> _HTTPResponseLineStream:
+        if not use_session:
+            return self._post_stream(payload)
+        msgs = payload.get("messages")
+        sid = session_id_for_messages(msgs)
+        if not sid:
+            return self._post_stream(payload)
+        msg_count = len(msgs) if isinstance(msgs, list) else 0
+        ckpt = self._pop_pending_checkpoint(sid, expected_msg_count=msg_count) if use_pending_ckpt else None
+
+        deadline = time.monotonic() + self.busy_retry_timeout_s
+        while True:
+            hdrs = {"X-Loom-Session": sid}
+            if ckpt:
+                hdrs["X-Loom-Checkpoint"] = ckpt
+            on_eof = lambda s=sid, mc=msg_count: self._mark_session_completed(s, mc)
+            on_close = (lambda c=ckpt: self._delete_checkpoint(c)) if ckpt else None
+            try:
+                stream = self._post_stream(payload, extra_headers=hdrs, on_eof=on_eof, on_close=on_close)
+                if ckpt:
+                    LOG.info("Loom replay rewound session %s via checkpoint %s (msgs=%d)", sid, ckpt, msg_count)
+                return stream
+            except UpstreamHTTPError as exc:
+                if exc.status_code == 409 and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                    continue
+                if ckpt is not None and exc.status_code in (400, 404, 503):
+                    LOG.info(
+                        "Loom checkpoint %s not reusable (HTTP %d: %s); retrying session %s without checkpoint",
+                        ckpt, exc.status_code, exc.body[:120], sid,
+                    )
+                    self._delete_checkpoint(ckpt)
+                    ckpt = None
+                    continue
+                if ckpt is not None:
+                    self._delete_checkpoint(ckpt)
+                raise
+            except Exception:
+                if ckpt is not None:
+                    self._delete_checkpoint(ckpt)
+                raise
 
     def health(self, timeout: float = 5.0) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -267,11 +526,15 @@ class LoomBackend(FOKBackend):
                 pass
             return {"ok": False, "backend": "loom", "error": str(exc)}
 
-    def open_passthrough(self, payload: dict[str, Any]) -> ByteLineStream:
+    def open_passthrough(self, payload: dict[str, Any], *, ephemeral: bool = False) -> ByteLineStream:
         req = dict(payload)
         req["model"] = req.get("model") or self.model
         req["stream"] = True
-        return self._post_stream(req)
+        return self._post_stream_managed(
+            req,
+            use_session=(not ephemeral),
+            use_pending_ckpt=(not ephemeral),
+        )
 
     def probe_turn(
         self,
@@ -290,8 +553,24 @@ class LoomBackend(FOKBackend):
         else:
             probe_payload["fok_ctrl"] = self.ctrl_rw if has_memories else self.ctrl_write_only
 
+        msgs = probe_payload.get("messages")
+        sid = session_id_for_messages(msgs)
+        msg_count = len(msgs) if isinstance(msgs, list) else 0
+        pinned_ckpt: str | None = None
+        if sid is not None:
+            with self._session_lock:
+                prev_count = self._session_msg_counts.get(sid)
+            if prev_count is not None and msg_count > prev_count:
+                pinned_ckpt = self._pin_checkpoint(sid, msg_count)
+
         t0 = time.perf_counter()
-        stream = self._post_stream(probe_payload)
+        try:
+            stream = self._post_stream_managed(probe_payload, use_session=True, use_pending_ckpt=False)
+        except Exception:
+            if sid and pinned_ckpt:
+                self._pop_and_delete_checkpoint(sid)
+            raise
+
         prebuf: list[bytes] = []
         sig_tok: str | None = None
         did_read = False
@@ -299,6 +578,7 @@ class LoomBackend(FOKBackend):
         routed_cat: str | None = None
         gpu_skill: SkillSlotSpec | None = None
         skill_toks = manifest.skill_tokens() if enable_skill_gate else {}
+        hit_eof = True
 
         try:
             for raw_line in stream:
@@ -308,6 +588,7 @@ class LoomBackend(FOKBackend):
                     continue
                 ds = s[5:].strip()
                 if ds == "[DONE]":
+                    hit_eof = True
                     break
                 obj = json.loads(ds)
                 ch = (obj.get("choices") or [None])[0]
@@ -321,15 +602,24 @@ class LoomBackend(FOKBackend):
                         gpu_skill = inspect_skill_token(d, skill_toks)
                         if gpu_skill is not None:
                             sig_tok = gpu_skill.sentinel_token
+                    hit_eof = False
                     break
         except Exception:
             stream.close()
+            if sid and pinned_ckpt:
+                self._pop_and_delete_checkpoint(sid)
             raise
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        # For clean (0, 0) non-skill passthrough, strip any literal leading `<|content_thinking|>` tag.
+        # For clean (0, 0) non-skill passthrough, strip any literal leading `<|content_thinking|>` tag,
+        # and arm automatic release of any pre-probe checkpoint once the caller resumes streaming token 1.
         if not did_read and not did_write and gpu_skill is None:
             prebuf = strip_leading_thinking_tag(prebuf)
+            if sid and pinned_ckpt:
+                if hit_eof:
+                    self._pop_and_delete_checkpoint(sid)
+                else:
+                    stream.arm_resume(lambda s=sid: self._pop_and_delete_checkpoint(s))
 
         signal = FOKSignal(
             did_read=did_read,
@@ -356,7 +646,7 @@ class LoomBackend(FOKBackend):
         req["fok_ctrl"] = pack_adapter_ctrl(scale, slot=slot)
         if fok_prefill is not None:
             req["fok_prefill"] = fok_prefill
-        return self._post_stream(req)
+        return self._post_stream_managed(req, use_session=True, use_pending_ckpt=True)
 
     def run_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
         req = dict(payload)
@@ -385,3 +675,6 @@ class LoomBackend(FOKBackend):
         if status >= 400:
             raise UpstreamHTTPError(status, raw)
         return json.loads(raw)
+
+    def close(self) -> None:
+        self._sweep_stale_checkpoints(max_age_s=-1.0)

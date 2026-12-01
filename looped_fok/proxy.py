@@ -173,9 +173,17 @@ def normalize_loom_payload(
     return out, is_aux
 
 
-def build_write_context(norm_msgs: list[dict[str, Any]], max_prev_chars: int = 2400) -> str:
-    """Build recent conversation context for Write-FOK extraction."""
+def build_write_context(
+    norm_msgs: list[dict[str, Any]],
+    max_prev_chars: int = 2400,
+    max_user_chars: int = 4000,
+) -> str:
+    """Build recent conversation context for Write-FOK extraction (bounded for fast background extraction)."""
     user_text = extract_user_text(norm_msgs[-1]) if norm_msgs else ""
+    if len(user_text) > max_user_chars:
+        head = max_user_chars * 3 // 5
+        tail = max_user_chars - head
+        user_text = user_text[:head] + "\n...[truncated]...\n" + user_text[-tail:]
     prev_asst = ""
     for m in reversed(norm_msgs[:-1]):
         if m.get("role") == "assistant":
@@ -1149,7 +1157,7 @@ def make_handler(state: FOKProxyState):
                 state.telemetry.record_passthrough(reason=reason, scope=str(write_meta.get("scope", "default")))
                 LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
                 try:
-                    with state.backend.open_passthrough(base_payload) as resp:
+                    with state.backend.open_passthrough(base_payload, ephemeral=is_aux) as resp:
                         if want_stream:
                             self._stream_passthrough(resp)
                         else:
