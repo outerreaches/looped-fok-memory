@@ -1411,7 +1411,10 @@ def make_handler(state: FOKProxyState):
             pf = f"<|message_model|><|content_thinking|>{thinking_text}"
             et_hits: dict[int, float] = {}
             for sp_ch in et_channels:
-                et_hits.update(state.backend.probe_bus(base_payload, channel=sp_ch.channel, fok_prefill=pf))
+                try:
+                    et_hits.update(state.backend.probe_bus(base_payload, channel=sp_ch.channel, fok_prefill=pf))
+                except Exception as exc:
+                    LOG.debug("end_thinking probe_bus ch=%d skipped: %s", sp_ch.channel, exc)
             et_res = state.probe_bus.dispatch_hits(
                 "end_thinking",
                 et_hits,
@@ -1968,7 +1971,10 @@ def make_handler(state: FOKProxyState):
             if pass0_bus_channels:
                 bus_hits = dict(sig.bus_hits)
                 if not bus_hits and state.backend.capabilities().extra.get("supports_probe_bus"):
-                    bus_hits.update(state.backend.probe_bus(base_payload))
+                    try:
+                        bus_hits.update(state.backend.probe_bus(base_payload))
+                    except Exception as exc:
+                        LOG.debug("pass0 probe_bus skipped: %s", exc)
                 bus_res = state.probe_bus.dispatch_hits(
                     "pass0",
                     bus_hits,

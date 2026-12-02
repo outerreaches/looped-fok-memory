@@ -68,9 +68,9 @@ See [`../docs/capability_cartridges.md`](../docs/capability_cartridges.md) for t
 # 1. Start the Loom 0.3.0 server on loopback :8189
 loom-serve \
   --device=amdgpu://?completion_spin_ns=4294967295 \
-  --pool_backing=fixed --parameter_mode=file \
+  --parameter_mode=file \
   --listen=127.0.0.1:8189 \
-  --model=/path/to/deploy_multislot_prod.json
+  --model=/path/to/deploy_multislot_16_prod.json
 
 # 2. Start the OpenAI-compatible Looped FOK proxy on loopback :8190
 looped-fok serve \

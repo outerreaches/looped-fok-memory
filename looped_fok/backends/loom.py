@@ -763,7 +763,7 @@ class LoomBackend(FOKBackend):
         channel: int | None = None,
         fok_prefill: str | None = None,
     ) -> dict[int, float]:
-        """Run a lightweight KV-cached Probe Bus query (`gate_mode=6` sweep or `gate_mode=7` targeted check)."""
+        """Run a lightweight KV-cached Probe Bus query (`gate_mode=6` sweep or `gate_mode=4/12` targeted check)."""
         _, num_probes = self._detect_bank_dims()
         if num_probes < 16:
             return {}
@@ -788,6 +788,7 @@ class LoomBackend(FOKBackend):
         if stream is None:
             return {}
         hits: dict[int, float] = {}
+        seen_token = False
         try:
             for raw_line in stream:
                 s = raw_line.decode("utf-8", "ignore").strip()
@@ -796,6 +797,8 @@ class LoomBackend(FOKBackend):
                 ds = s[5:].strip()
                 if ds == "[DONE]":
                     break
+                if seen_token:
+                    continue
                 obj = json.loads(ds)
                 ch0 = (obj.get("choices") or [None])[0]
                 d = (ch0 or {}).get("delta") or {}
@@ -805,7 +808,7 @@ class LoomBackend(FOKBackend):
                         hits[channel] = 1.0
                     elif hit_ch is not None:
                         hits[hit_ch] = 1.0
-                    break
+                    seen_token = True
         finally:
             stream.close()
         return hits

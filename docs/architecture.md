@@ -120,14 +120,17 @@ Bits  8..0  : scale_a_q (9-bit fixed-point scale for Layer A: scale_a = scale_a_
 
 Pairwise empirical orthogonality across 8 cartridges on 512 real `result_norm` tokens confirms `|cos(memory, skills)| <= 0.004`, `|cos(humanwrite-v2, coding/engineering)| <= 0.064`, and p95 layered `||0.8·a + 0.8·b|| / ||h|| <= 0.357` (well below the `0.50 × ||h||` norm guard).
 
-### 7.2 32-Channel Metacognitive Probe Bus (`gate_mode = 5, 6, 7`)
+### 7.2 32-Channel Metacognitive Probe Bus (`gate_mode = 4, 5, 6`)
 - **Channel Map (`CHANNEL_TOKEN_IDS` in `looped_fok/manifest.py`):** 32 verified non-colliding `unused_` sentinel token IDs in `200025..200058` (skipping non-unused IDs `200028` and `200049`), plus `<|unused_200023|>` for targeted single-channel hits:
-  - **Channels `0..14`:** Capability routing (`Slot 1..15`, active on `pass0` when `gate_mode = 5` / `9` / `15`).
-  - **Channels `15..31`:** Generalized metacognitive signals (`ch=15: phase_synthesize` on `tool_return`, `ch=16: needs_verify` on `end_thinking` / `</thought>`, `ch=17..31` reserved for `needs_web_search`, `needs_code_exec`, `needs_clarify`, etc.).
-- **`gate_mode = 6` (Bus Sweep):** Scans `ch=15..31` over a 1-token KV-cached boundary (`span_len >= 1`) and emits the highest-scoring sentinel token (`200041..200058`) if its logit exceeds `0`.
-- **`gate_mode = 7` (Targeted Query):** Evaluates a specific channel `ch` encoded in `vec_id`/`reader_slot` and emits `<|unused_200023|>` on hit.
+  - **Channels `0..14`:** Capability routing (`Slot 1..15`, active on `pass0` when `gate_mode = 9` (`1|8`) or `15` (`7|8`, Write-Only + Skill)).
+  - **Channels `15..31`:** Generalized metacognitive signals (`ch=15: phase_synthesize` on `tool_return` — enabled by default; `ch=16: needs_verify` on `end_thinking` / `</thought>`; `ch=17..31` reserved for `needs_web_search`, `needs_code_exec`, `needs_clarify`, etc.).
+- **`gate_mode = 6` (Bus Sweep):** Scans `ch=12..31` over a 1-token KV-cached boundary (`span_len >= 1`) and emits the highest-scoring sentinel token if its logit exceeds `0`.
+- **`gate_mode = 4` / `12` (`4 | ((ch >> 4) << 3)`, Targeted Query):** Evaluates a specific channel `ch` (`0..31`) without colliding with Stage D.2 Write-Only (`gate_mode = 7` / `15`) and emits `<|unused_200023|>` on hit.
 - **`</thought>` Boundary Interceptor (`_maybe_intercept_end_thinking`):** When any `end_thinking` channel (such as `ch=16: needs_verify`) is enabled via `POST /fok/bus`, the proxy halts generation at `</thought>`, runs a 1-token KV-cached `probe_bus(..., fok_prefill=...)` check, invokes any registered sidecar/layer action, and resumes visible output seamlessly.
 - **Optional External Control:** `SessionCapabilityManager` (`/fok/session/cartridges`, `X-FOK-Session`) and the zero-dependency stdio MCP server (`looped_fok.mcp_cartridges`) allow explicit per-session layering/pinning/releasing while keeping subconscious Pass-0 autopilot as the default.
 
 ### 7.3 `CalibratedRefGate` (`ref_gate.npz`) & KV-Safe `fok_prefill`
 Reference-only and hybrid `.fokpkg` v2 bundles embed a pure-NumPy calibrated TF-IDF + L2 logistic gate (`ref_gate.npz`, auto-trained with OOV-aware L2 normalization and word-priority vocabulary) that filters false-positive reference triggers (`cartridge-forge`: `9/9` TP, `0/19` FP; `electronics-audits`: `5/5` TP, `0/19` FP). Retrieved `[FOK_MEMORY]` payloads are injected via KV-cache-safe `fok_prefill` so prior conversation prefixes remain cached.
+
+### 7.4 Optional Per-Token Learned Gate (`fok.ad_g_w / fok.ad_g_b`, `tok_gate.npz`, `v0.7.0`)
+Inspired by GLM-5.4's gated progressive updates, each Post-Coda SwiGLU slot supports an optional `2,305`-parameter (`9.2 KB` F32) per-token logistic gate on `result_norm`: `g(h) = sigmoid(w_g · h + b_g)` (`fok.ad_g_w [16, 2304]`, `fok.ad_g_b [16]`, `147 KB` total across 16 slots). Legacy ungated `.fokpkg` bundles default to `w_g = 0, b_g = +10.0` (`g ≈ 1.0`, 100% backward compatible). On Loom AMDGPU, when `scale * g(h) <= 1e-3`, `@g_fok_coda_adapter` short-circuits and skips the 1024-neuron SwiGLU matmul entirely — eliminating off-domain interference on CoT prose, markdown explanations, and tool-call JSON tokens (`0.994–0.996` within-turn OOF AUC, `-100%` `tool_json` & prose KL).

@@ -135,7 +135,7 @@ Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when di
 
 ```bash
 pip install -e ".[cartridges,dev]"
-python3 -m unittest discover -s tests -v   # 43/43 unit & integration tests
+python3 -m unittest discover -s tests -v   # 45/45 unit & integration tests
 ```
 
 ### Option A — Linux / AMD ROCm (`--backend loom`)
