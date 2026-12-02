@@ -226,6 +226,39 @@ def _canonicalize_messages_for_template(messages: list[dict[str, Any]]) -> list[
     return out
 
 
+DEFAULT_MLX_MAX_TOKENS = 32768
+
+
+def _resolve_max_tokens(payload: dict[str, Any], default: int = DEFAULT_MLX_MAX_TOKENS) -> int:
+    """Resolve OpenAI `max_tokens` / `max_completion_tokens` without silently capping CoT at 1024."""
+    val = payload.get("max_tokens")
+    if val is None:
+        val = payload.get("max_completion_tokens")
+    try:
+        n = int(val) if val is not None else 0
+    except (TypeError, ValueError):
+        n = 0
+    return n if n > 0 else int(default)
+
+
+def _infer_initial_parser_mode(fok_prefill: str | None) -> str:
+    """Determine initial MLX token parser mode from the last content delimiter in `fok_prefill`."""
+    if not fok_prefill:
+        return "header"
+    pos_think = fok_prefill.rfind(TOK_THINK)
+    pos_text = fok_prefill.rfind(TOK_TEXT)
+    pos_tool = fok_prefill.rfind(TOK_TOOL)
+    pos_end = fok_prefill.rfind(TOK_END_MSG)
+    best_pos = max(pos_think, pos_text, pos_tool, pos_end)
+    if best_pos < 0 or best_pos == pos_end:
+        return "header"
+    if best_pos == pos_text:
+        return "text"
+    if best_pos == pos_tool:
+        return "tool"
+    return "thinking"
+
+
 class _MLXGenerationStream(ByteLineStream):
     """Streaming SSE generator backed by MLX GPU decode with exact token-ID state machine and immediate cancellation."""
 
@@ -954,7 +987,7 @@ class MLXBackend(FOKBackend):
             first_logits=logits,
             cache=cache,
             model_name=str(payload.get("model") or self.model_name),
-            max_tokens=int(payload.get("max_tokens") or 1024),
+            max_tokens=_resolve_max_tokens(payload),
             temperature=float(payload.get("temperature") if payload.get("temperature") is not None else 1.0),
             top_p=float(payload.get("top_p") if payload.get("top_p") is not None else 1.0),
             stop_strings=payload.get("stop") if isinstance(payload.get("stop"), list) else ([payload["stop"]] if isinstance(payload.get("stop"), str) else None),
@@ -1003,7 +1036,7 @@ class MLXBackend(FOKBackend):
             first_logits=logits,
             cache=cache,
             model_name=str(base_payload.get("model") or self.model_name),
-            max_tokens=int(base_payload.get("max_tokens") or 1024),
+            max_tokens=_resolve_max_tokens(base_payload),
             temperature=float(base_payload.get("temperature") if base_payload.get("temperature") is not None else 1.0),
             top_p=float(base_payload.get("top_p") if base_payload.get("top_p") is not None else 1.0),
             stop_strings=base_payload.get("stop") if isinstance(base_payload.get("stop"), list) else ([base_payload["stop"]] if isinstance(base_payload.get("stop"), str) else None),
@@ -1046,13 +1079,13 @@ class MLXBackend(FOKBackend):
             logits = self._forward_logits(last_in, cache, adapter_slot=slot, adapter_scale=scale, adapter_layers=layers)
             mx.eval(logits, [c.state for c in cache])
 
-        init_mode = "thinking" if (fok_prefill and TOK_THINK in fok_prefill) else "header"
+        init_mode = _infer_initial_parser_mode(fok_prefill)
         return _MLXGenerationStream(
             self,
             first_logits=logits,
             cache=cache,
             model_name=str(base_payload.get("model") or self.model_name),
-            max_tokens=int(base_payload.get("max_tokens") or 1024),
+            max_tokens=_resolve_max_tokens(base_payload),
             temperature=float(base_payload.get("temperature") if base_payload.get("temperature") is not None else 1.0),
             top_p=float(base_payload.get("top_p") if base_payload.get("top_p") is not None else 1.0),
             stop_strings=base_payload.get("stop") if isinstance(base_payload.get("stop"), list) else ([base_payload["stop"]] if isinstance(base_payload.get("stop"), str) else None),

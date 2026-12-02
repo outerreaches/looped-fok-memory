@@ -346,6 +346,27 @@ class TestProbeBusAndLayering(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_mlx_max_tokens_and_parser_mode(self) -> None:
+        from looped_fok.backends.mlx import (
+            DEFAULT_MLX_MAX_TOKENS,
+            TOK_END_MSG,
+            TOK_TEXT,
+            TOK_THINK,
+            _infer_initial_parser_mode,
+            _resolve_max_tokens,
+        )
+
+        self.assertEqual(_resolve_max_tokens({}), DEFAULT_MLX_MAX_TOKENS)
+        self.assertGreaterEqual(DEFAULT_MLX_MAX_TOKENS, 16384)
+        self.assertEqual(_resolve_max_tokens({"max_tokens": None, "max_completion_tokens": 16384}), 16384)
+        self.assertEqual(_resolve_max_tokens({"max_tokens": 4096, "max_completion_tokens": 16384}), 4096)
+        self.assertEqual(_resolve_max_tokens({"max_tokens": 0}), DEFAULT_MLX_MAX_TOKENS)
+
+        self.assertEqual(_infer_initial_parser_mode(None), "header")
+        self.assertEqual(_infer_initial_parser_mode(f"{TOK_THINK}reasoning..."), "thinking")
+        self.assertEqual(_infer_initial_parser_mode(f"{TOK_THINK}done{TOK_END_MSG}{TOK_TEXT}"), "text")
+        self.assertEqual(_infer_initial_parser_mode(f"{TOK_THINK}done{TOK_END_MSG}"), "header")
+
 
 if __name__ == "__main__":
     unittest.main()
