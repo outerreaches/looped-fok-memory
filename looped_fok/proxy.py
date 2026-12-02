@@ -228,6 +228,34 @@ AUTO_LEARN_SYS = (
 )
 
 
+_WORKSPACE_PATH_RES = (
+    re.compile(r'session workspace:\s*"([^"]+)"', re.IGNORECASE),
+    re.compile(r"your working directory is\s+([^\n.]+)", re.IGNORECASE),
+    re.compile(r"(?:current\s+)?working directory[:=]\s*([^\n,;]+)", re.IGNORECASE),
+    re.compile(r"\bworkspace[:=]\s*([^\n,;]+)", re.IGNORECASE),
+    re.compile(r"\bcwd[:=]\s*([^\n,;]+)", re.IGNORECASE),
+)
+
+
+def derive_workspace_scope(norm_msgs: list[dict[str, Any]]) -> str | None:
+    """Derive a clean `repo:<slug>` scope from standard workspace/cwd hints in system messages."""
+    for m in norm_msgs:
+        if m.get("role") != "system":
+            continue
+        txt = extract_user_text(m)
+        if not txt:
+            continue
+        for pat in _WORKSPACE_PATH_RES:
+            hit = pat.search(txt)
+            if hit:
+                raw_path = hit.group(1).strip().strip("\"'`.,;)")
+                base = Path(raw_path).name.strip()
+                slug = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
+                if slug:
+                    return f"repo:{slug[:48]}"
+    return None
+
+
 def extract_effective_user_text(norm_msgs: list[dict[str, Any]]) -> str:
     """Return the latest real human user message, skipping trailing harness wrapper blocks."""
     if not norm_msgs:
@@ -1520,6 +1548,13 @@ def make_handler(state: FOKProxyState):
                 default_top_p=state.default_top_p,
             )
             norm_msgs = base_payload["messages"]
+            if write_meta.get("scope") in ("auto", "default") and (
+                (self.headers.get("X-FOK-Scope") or "").strip().lower() in ("", "auto")
+            ):
+                derived_scope = derive_workspace_scope(norm_msgs)
+                if derived_scope:
+                    write_meta["scope"] = derived_scope
+                    ctx["allowed_scopes"] = [derived_scope, "global"]
             total_prompt_chars = state.log_prefix_diff(norm_msgs, str(write_meta.get("scope", "default")))
 
             # Agentic Loop Guard: only fresh user turns (non-auxiliary) engage Read+Write FOK!
@@ -1693,13 +1728,15 @@ def make_handler(state: FOKProxyState):
                 scope=str(write_meta.get("scope", "default")),
                 query_preview=q_prev,
             )
+            roles_summary = ",".join(f"{str(m.get('role','?'))[0]}:{len(extract_user_text(m))}" for m in norm_msgs[-6:])
             LOG.info(
-                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s(%s) refs=%s (%.1f ms, has_mem=%s, q=%r)",
+                "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s(%s) refs=%s (%.1f ms, has_mem=%s, scope=%s, msgs=%d[%s], tools=%d, q=%r)",
                 sig.raw_token, int(did_read), int(did_write), routed_cat,
                 chosen_skill.name if chosen_skill else None,
                 skill_source if chosen_skill else "-",
                 [m["cartridge"] for m in ref_meta] if ref_meta else [],
-                sig_ms, has_mem, user_text[:60],
+                sig_ms, has_mem, scope_str, len(norm_msgs), roles_summary,
+                len(base_payload.get("tools") or []), user_text[:60],
             )
 
             def _with_cartridge_refs(payload_in: dict[str, Any], block: str) -> dict[str, Any]:
