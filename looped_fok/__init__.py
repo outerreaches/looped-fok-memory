@@ -13,6 +13,7 @@ from .backends import (
 from .cartridges import CartridgeManager, build_fokpkg_v2, verify_fokpkg_v2
 from .client import UnifiedFOKClient
 from .manifest import BankManifest, SidecarArtifact, SkillSlotSpec
+from .ref_gate import CalibratedRefGate
 from .sqlite_store import SQLiteMemoryStore
 from .store import (
     CATEGORY_LIST,
@@ -28,6 +29,7 @@ __all__ = [
     "BankManifest",
     "CATEGORY_LIST",
     "CATEGORY_TOKENS",
+    "CalibratedRefGate",
     "CartridgeManager",
     "FOKBackend",
     "FOKSignal",

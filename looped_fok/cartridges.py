@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 
 from .manifest import BankManifest, SkillSlotSpec
+from .ref_gate import CalibratedRefGate
 from .sqlite_store import SQLiteMemoryStore
 from .store import ScopePolicyFilter
 
@@ -83,6 +84,8 @@ def build_fokpkg_v2(
     memories_db: str | Path | None = None,
     adapter_gguf: str | Path | None = None,
     router_probe_npz: str | Path | None = None,
+    ref_gate_npz: str | Path | bytes | None = None,
+    auto_ref_gate: bool = True,
     gate: dict[str, Any] | None = None,
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -97,6 +100,17 @@ def build_fokpkg_v2(
         entries.append(("adapter.gguf", Path(adapter_gguf).expanduser().read_bytes()))
     if router_probe_npz is not None:
         entries.append(("router_probe.npz", Path(router_probe_npz).expanduser().read_bytes()))
+    if ref_gate_npz is not None:
+        raw_gate = ref_gate_npz if isinstance(ref_gate_npz, (bytes, bytearray)) else Path(ref_gate_npz).expanduser().read_bytes()
+        entries.append(("ref_gate.npz", bytes(raw_gate)))
+    elif memories_db is not None and auto_ref_gate:
+        cal_gate = CalibratedRefGate.train_from_sqlite(
+            memories_db,
+            name=name.strip().lower(),
+            scope=scope.strip(),
+            description=description.strip(),
+        )
+        entries.append(("ref_gate.npz", cal_gate.to_bytes()))
     if not entries:
         raise ValueError("A .fokpkg v2 bundle must contain at least one of memories.db or adapter.gguf")
 
@@ -208,6 +222,7 @@ class CartridgeRecord:
     has_memories: bool = False
     has_adapter: bool = False
     has_probe: bool = False
+    has_ref_gate: bool = False
     bundle_sha256: str = ""
     size_bytes: int = 0
     gate: dict[str, Any] = field(default_factory=dict)
@@ -227,6 +242,7 @@ class _MountedRefHandle:
     store: SQLiteMemoryStore
     card_count: int
     mounted_at: float
+    ref_gate: CalibratedRefGate | None = None
 
 
 class CartridgeManager:
@@ -396,6 +412,7 @@ class CartridgeManager:
                             has_memories="memories.db" in files,
                             has_adapter="adapter.gguf" in files,
                             has_probe="router_probe.npz" in files,
+                            has_ref_gate="ref_gate.npz" in files,
                             bundle_sha256=_sha256_bytes(p.read_bytes()),
                             size_bytes=size,
                             gate=dict(man.get("gate") or {}),
@@ -534,11 +551,34 @@ class CartridgeManager:
             out_dir = self.cache_dir / f"{key}_{rec.bundle_sha256[:12]}"
             out_dir.mkdir(parents=True, exist_ok=True)
             db_file = out_dir / "memories.db"
+            gate_file = out_dir / "ref_gate.npz"
+            ref_gate: CalibratedRefGate | None = None
             with zipfile.ZipFile(rec.path, "r") as zf:
                 db_file.write_bytes(zf.read("memories.db"))
+                if "ref_gate.npz" in zf.namelist():
+                    raw_gate = zf.read("ref_gate.npz")
+                    gate_file.write_bytes(raw_gate)
+                    ref_gate = CalibratedRefGate.from_bytes(raw_gate)
 
             store = SQLiteMemoryStore(db_file, policy=ScopePolicyFilter(), default_top_k=5)
             n_cards = store.count_active()
+            if ref_gate is None and n_cards > 0:
+                if gate_file.exists():
+                    try:
+                        ref_gate = CalibratedRefGate.from_bytes(gate_file.read_bytes())
+                    except Exception:
+                        ref_gate = None
+                if ref_gate is None:
+                    try:
+                        ref_gate = CalibratedRefGate.train_from_sqlite(
+                            db_file,
+                            name=key,
+                            scope=rec.scope,
+                            description=rec.description,
+                        )
+                        gate_file.write_bytes(ref_gate.to_bytes())
+                    except Exception as exc:
+                        LOG.warning("Auto-training fallback ref_gate for %s failed: %s", key, exc)
             self._mounted_refs[key] = _MountedRefHandle(
                 name=key,
                 scope=rec.scope,
@@ -547,9 +587,19 @@ class CartridgeManager:
                 store=store,
                 card_count=n_cards,
                 mounted_at=time.time(),
+                ref_gate=ref_gate,
             )
-            LOG.info("Hot-mounted cartridge reference DB: %s (scope=%s, cards=%d)", key, rec.scope, n_cards)
-            res = {"status": "mounted", "name": key, "scope": rec.scope, "cards": n_cards}
+            LOG.info(
+                "Hot-mounted cartridge reference DB: %s (scope=%s, cards=%d, ref_gate=%s)",
+                key, rec.scope, n_cards, "calibrated" if ref_gate is not None else "lexical",
+            )
+            res = {
+                "status": "mounted",
+                "name": key,
+                "scope": rec.scope,
+                "cards": n_cards,
+                "has_ref_gate": ref_gate is not None,
+            }
         self.save_state()
         return res
 
@@ -599,6 +649,13 @@ class CartridgeManager:
             # by querying normally and checking whether FTS5 returned relevant hits.
             if h.kind == "hybrid" and active_key is not None and not is_active_hybrid:
                 continue
+
+            gate_score: float | None = None
+            if not is_active_hybrid and h.ref_gate is not None:
+                gate_score = h.ref_gate.score(q)
+                if gate_score <= 0.0:
+                    continue
+
             ctx = {"tenant_id": "default", "allowed_scopes": [h.scope, "global"]}
             try:
                 res = h.store.query_by_category("fact_constraint", q, ctx, top_k=top_k)
@@ -608,9 +665,8 @@ class CartridgeManager:
                 continue
             if not mems:
                 continue
-            # Require word-boundary non-stopword match against declared key/tags/domain anchor
-            # so incidental conversational words ("draft", "chat") in card bodies never trigger refs.
-            if not is_active_hybrid:
+            # Fallback lexical anchor gate ONLY if cartridge has no calibrated ref_gate
+            if not is_active_hybrid and h.ref_gate is None:
                 q_toks = {
                     t.lower()
                     for t in _TOKEN_RE.findall(q)
@@ -644,14 +700,15 @@ class CartridgeManager:
                     continue
             lines = "\n".join(f"- [{m['key']}]: {m['value']}" for m in mems)
             blocks.append(f"[FOK_MEMORY: Cartridge {h.name} ({h.scope})]\n{lines}\n[/FOK_MEMORY]")
-            meta.append(
-                {
-                    "cartridge": h.name,
-                    "scope": h.scope,
-                    "count": len(mems),
-                    "keys": [m["key"] for m in mems],
-                }
-            )
+            entry_meta: dict[str, Any] = {
+                "cartridge": h.name,
+                "scope": h.scope,
+                "count": len(mems),
+                "keys": [m["key"] for m in mems],
+            }
+            if gate_score is not None:
+                entry_meta["gate_score"] = round(gate_score, 3)
+            meta.append(entry_meta)
         return "\n\n".join(blocks), meta
 
     # ------------------------------------------------------------------
@@ -888,7 +945,13 @@ class CartridgeManager:
                 "bank_audit": bank_audit_out,
                 "active_slots": active_slots,
                 "mounted_references": [
-                    {"name": h.name, "scope": h.scope, "kind": h.kind, "cards": h.card_count}
+                    {
+                        "name": h.name,
+                        "scope": h.scope,
+                        "kind": h.kind,
+                        "cards": h.card_count,
+                        "has_ref_gate": h.ref_gate is not None,
+                    }
                     for h in self._mounted_refs.values()
                 ],
                 "shelf": shelf,

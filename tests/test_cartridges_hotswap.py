@@ -602,10 +602,16 @@ class TestHotSwapCartridges(unittest.TestCase):
                 self.assertEqual(blk_draft, "")
                 self.assertEqual(meta_draft, [])
 
-                # Real domain query triggers cleanly via key/tag anchor + content hits
+                # Real domain query triggers cleanly via calibrated ref_gate (with positive gate_score!)
                 blk_hit, meta_hit = mgr.retrieve_reference_context("How do I build a fokpkg bundle?")
                 self.assertIn("fokpkg_v2_bundle_format", blk_hit)
                 self.assertEqual(len(meta_hit), 1)
+                self.assertGreater(meta_hit[0]["gate_score"], 0.0)
+
+                # Verify ref_gate.npz was auto-packed and SHA-256 verified inside the .fokpkg bundle
+                rec = mgr.get_record("cartridge-forge")
+                self.assertIsNotNone(rec)
+                self.assertTrue(rec.has_ref_gate)
             finally:
                 mgr.close()
 

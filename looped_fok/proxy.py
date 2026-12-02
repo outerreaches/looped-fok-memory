@@ -1729,12 +1729,16 @@ def make_handler(state: FOKProxyState):
                 query_preview=q_prev,
             )
             roles_summary = ",".join(f"{str(m.get('role','?'))[0]}:{len(extract_user_text(m))}" for m in norm_msgs[-6:])
+            ref_tags = [
+                f"{m['cartridge']}({m['gate_score']:+.2f})" if m.get("gate_score") is not None else m["cartridge"]
+                for m in ref_meta
+            ]
             LOG.info(
                 "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s(%s) refs=%s (%.1f ms, has_mem=%s, scope=%s, msgs=%d[%s], tools=%d, q=%r)",
                 sig.raw_token, int(did_read), int(did_write), routed_cat,
                 chosen_skill.name if chosen_skill else None,
                 skill_source if chosen_skill else "-",
-                [m["cartridge"] for m in ref_meta] if ref_meta else [],
+                ref_tags,
                 sig_ms, has_mem, scope_str, len(norm_msgs), roles_summary,
                 len(base_payload.get("tools") or []), user_text[:60],
             )
