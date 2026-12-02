@@ -363,11 +363,22 @@ class ProxyTelemetry:
         self.recent_writes: deque[dict[str, Any]] = deque(maxlen=max_events)
         self.recent_turns: deque[dict[str, Any]] = deque(maxlen=max_events)
 
-    def record_passthrough(self, reason: str = "tool", scope: str = "default") -> int:
+    def record_passthrough(
+        self,
+        reason: str = "tool",
+        scope: str = "default",
+        *,
+        skill: str | None = None,
+        skill_slot: int | None = None,
+        skill_source: str | None = None,
+        query_preview: str = "",
+    ) -> int:
         with self._lock:
             self._seq += 1
             self.total_requests += 1
             self.passthrough_requests += 1
+            if skill:
+                self.skill_dispatches[skill] = self.skill_dispatches.get(skill, 0) + 1
             self.recent_turns.append({
                 "seq": self._seq,
                 "ts": round(time.time(), 2),
@@ -377,14 +388,14 @@ class ProxyTelemetry:
                 "did_read": False,
                 "did_write": False,
                 "category": None,
-                "skill": None,
-                "skill_slot": None,
-                "skill_source": None,
+                "skill": skill,
+                "skill_slot": skill_slot,
+                "skill_source": skill_source,
                 "in_pass": False,
                 "surfaced_ids": [],
                 "probe_ms": 0.0,
                 "scope": scope,
-                "query_preview": "",
+                "query_preview": query_preview,
             })
             return self._seq
 
@@ -516,6 +527,8 @@ class FOKProxyState:
         self._health_cache: tuple[float, dict[str, Any]] | None = None
         self._prefix_lock = threading.Lock()
         self._last_msg_sigs: list[tuple[str, str, int]] = []
+        self._sticky_skill_lock = threading.Lock()
+        self._sticky_turn_skills: dict[str, tuple[str, str]] = {}
         self.telemetry = ProxyTelemetry()
 
         if backend is not None:
@@ -573,6 +586,28 @@ class FOKProxyState:
             self.enable_skills = True
         mem_slot_after = self.manifest.memory_slot()
         self.memory_slot_scale = mem_slot_after.scale
+
+    def set_sticky_turn_skill(self, scope: str, skill_name: str | None, user_text: str) -> None:
+        """Remember the active skill for a fresh user turn so subsequent tool-loop turns inherit it."""
+        key = scope or "default"
+        norm_q = " ".join((user_text or "").split())[:2000]
+        with self._sticky_skill_lock:
+            if skill_name and norm_q:
+                self._sticky_turn_skills[key] = (skill_name.strip().lower(), norm_q)
+            else:
+                self._sticky_turn_skills.pop(key, None)
+
+    def get_sticky_turn_skill(self, scope: str, trigger_user_text: str) -> SkillSlotSpec | None:
+        """Return carried-over live SkillSlotSpec if `trigger_user_text` matches the active turn in `scope`."""
+        key = scope or "default"
+        norm_q = " ".join((trigger_user_text or "").split())[:2000]
+        if not norm_q:
+            return None
+        with self._sticky_skill_lock:
+            rec = self._sticky_turn_skills.get(key)
+        if rec is None or rec[1] != norm_q:
+            return None
+        return self.manifest.skill_by_name(rec[0])
 
     def begin_pending_write(self) -> None:
         with self._pending_cond:
@@ -1491,17 +1526,66 @@ def make_handler(state: FOKProxyState):
             is_user_turn = (not is_aux) and bool(norm_msgs) and (norm_msgs[-1].get("role") == "user")
             user_text = extract_effective_user_text(norm_msgs) if is_user_turn else ""
 
+            scope_str = str(write_meta.get("scope", "default"))
+            raw_skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
+            pinned_sk = state.cartridges.pinned_skill
+            skill_hdr = raw_skill_hdr if raw_skill_hdr else (pinned_sk or "")
+            explicit_source = "header" if raw_skill_hdr else "pinned"
+            explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
+
             if not is_user_turn:
                 reason = "aux" if is_aux else str(norm_msgs[-1].get("role") if norm_msgs else "empty")
-                state.telemetry.record_passthrough(reason=reason, scope=str(write_meta.get("scope", "default")))
-                LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
                 tool_count, trigger_user_text, tool_names = (
-                    analyze_tool_exploration(norm_msgs) if (state.auto_learn and not is_aux) else (0, "", [])
+                    analyze_tool_exploration(norm_msgs) if not is_aux else (0, "", [])
                 )
+                tool_skill: SkillSlotSpec | None = None
+                tool_skill_source: str | None = None
+                if not is_aux and reason == "tool":
+                    if skill_hdr in ("off", "memory"):
+                        tool_skill = None
+                    elif explicit_skill is not None:
+                        tool_skill = explicit_skill
+                        tool_skill_source = explicit_source
+                    elif state.enable_skills and trigger_user_text:
+                        carried = state.get_sticky_turn_skill(scope_str, trigger_user_text)
+                        if carried is not None:
+                            tool_skill = carried
+                            tool_skill_source = "tool_carry"
+
+                q_prev_tool = (
+                    "[redacted]"
+                    if state.dashboard_redact_queries
+                    else (trigger_user_text.replace("\n", " ").strip()[:80] if tool_skill else "")
+                )
+                state.telemetry.record_passthrough(
+                    reason=reason,
+                    scope=scope_str,
+                    skill=tool_skill.name if tool_skill else None,
+                    skill_slot=tool_skill.slot if tool_skill else None,
+                    skill_source=tool_skill_source,
+                    query_preview=q_prev_tool,
+                )
+                if tool_skill is not None:
+                    LOG.info(
+                        "Tool-loop skill active (%s): skill=%s slot=%d scale=%.2f (tools=%d, q=%r)",
+                        tool_skill_source, tool_skill.name, tool_skill.slot, tool_skill.scale,
+                        tool_count, trigger_user_text[:60],
+                    )
+                else:
+                    LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
                 observe_auto = bool(state.auto_learn and not is_aux and tool_count >= state.auto_learn_min_tools)
                 obs: dict[str, Any] = {"content": "", "saw_tool_calls": False, "finish_reason": None, "completed": False}
                 try:
-                    with state.backend.open_passthrough(base_payload, ephemeral=is_aux) as resp:
+                    stream_ctx = (
+                        state.backend.open_adapter_replay(
+                            base_payload,
+                            slot=tool_skill.slot,
+                            scale=tool_skill.scale,
+                        )
+                        if tool_skill is not None
+                        else state.backend.open_passthrough(base_payload, ephemeral=is_aux)
+                    )
+                    with stream_ctx as resp:
                         if want_stream:
                             self._stream_passthrough(resp, observer=obs if observe_auto else None)
                         else:
@@ -1550,11 +1634,6 @@ def make_handler(state: FOKProxyState):
             with state.write_lock:
                 has_mem = state.store.has_active_memories(ctx)
 
-            raw_skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
-            pinned_sk = state.cartridges.pinned_skill
-            skill_hdr = raw_skill_hdr if raw_skill_hdr else (pinned_sk or "")
-            explicit_source = "header" if raw_skill_hdr else "pinned"
-            explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
             use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and explicit_skill is None and skill_hdr != "memory")
 
             try:
@@ -1590,6 +1669,9 @@ def make_handler(state: FOKProxyState):
                 skill_source = explicit_source
             elif (not did_read and not did_write) and gpu_skill is not None:
                 chosen_skill = gpu_skill
+
+            # Record active skill for this user turn so subsequent tool-loop turns carry it forward!
+            state.set_sticky_turn_skill(scope_str, chosen_skill.name if chosen_skill else None, user_text)
 
             # Query any mounted .fokpkg v2 reference/hybrid cartridges
             ref_block, ref_meta = state.cartridges.retrieve_reference_context(

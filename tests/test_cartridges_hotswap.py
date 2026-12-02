@@ -88,6 +88,7 @@ class _MockHotSwapBackend(FOKBackend):
         self.swaps: list[dict] = []
         self.force_did_read = force_did_read
         self._bank_weights = bank_weights
+        self.force_skill = None
         self.last_probe_payload: dict | None = None
         self.last_replay_payload: dict | None = None
         self.last_replay_slot: int | None = None
@@ -133,6 +134,7 @@ class _MockHotSwapBackend(FOKBackend):
                 did_read=self.force_did_read,
                 did_write=False,
                 routed_category="project_state" if self.force_did_read else None,
+                skill=self.force_skill if enable_skill_gate else None,
                 latency_ms=1.0,
             ),
             prebuffered_sse=[],
@@ -710,6 +712,87 @@ class TestHotSwapCartridges(unittest.TestCase):
         html = render_dashboard_html(require_auth=False)
         self.assertIn("function requireOpsUnlocked()", html)
         self.assertGreaterEqual(html.count("if (!requireOpsUnlocked()) return;"), 4)
+
+    def test_tool_loop_skill_carryover_and_pinned_skill(self) -> None:
+        """Active skill on Turn 1 (or pinned/header skill) MUST carry into subsequent last_role=tool turns."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            manifest = BankManifest.default()
+            backend = _MockHotSwapBackend(force_did_read=False)
+            backend.force_skill = manifest.skill_by_name("rust")
+            state = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=True, backend=backend, manifest=manifest,
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                hdrs = {"X-FOK-Scope": "repo:demo"}
+                # Turn 1 (user): Pass-0 triggers rust (Slot 1)
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Check out this repo and refactor cache.rs"}]},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(backend.last_replay_slot, 1)
+
+                # Turn 2 (tool result for SAME user prompt): MUST carry Slot 1 automatically!
+                backend.last_replay_slot = None
+                backend.last_passthrough_payload = None
+                tool_msgs = [
+                    {"role": "user", "content": "Check out this repo and refactor cache.rs"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                    {"role": "tool", "name": "read_file", "tool_call_id": "tc1", "content": "pub fn foo() {}"},
+                ]
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": tool_msgs},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(backend.last_replay_slot, 1)
+                self.assertIsNone(backend.last_passthrough_payload)
+
+                # Turn 3 (NEW user turn with no skill): MUST clear sticky skill!
+                backend.force_skill = None
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Check disk usage"}]},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                backend.last_replay_slot = None
+                tool_msgs2 = [
+                    {"role": "user", "content": "Check disk usage"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "tc2", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]},
+                    {"role": "tool", "name": "run_command", "tool_call_id": "tc2", "content": "10G free"},
+                ]
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": tool_msgs2},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                self.assertIsNone(backend.last_replay_slot)
+                self.assertIsNotNone(backend.last_passthrough_payload)
+
+                # Turn 4 (pinned skill on tool turn): MUST apply pinned skill even without Turn 1 Pass-0!
+                state.cartridges.set_pinned_skill("threejs")
+                backend.last_replay_slot = None
+                code, _ = _http_json(
+                    f"{base_url}/v1/chat/completions", "POST",
+                    {"model": "inkling-fok-memory", "messages": tool_msgs2},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(backend.last_replay_slot, 2)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
 
 
 if __name__ == "__main__":
