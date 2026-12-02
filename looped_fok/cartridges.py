@@ -311,8 +311,14 @@ class CartridgeManager:
                 self._slot_to_cartridge[sp.slot] = sp.name
 
         if self.cartridge_dir is not None:
-            self.rescan()
-            self.audit_bank_sync()
+            # Guard initial rescan/audit so auto-mounting hybrid refs never clobbers
+            # persisted `cartridge_state.json` before `_restore_state()` reads it.
+            self._restoring_state = True
+            try:
+                self.rescan()
+                self.audit_bank_sync()
+            finally:
+                self._restoring_state = False
             self._restore_state()
 
     @property
