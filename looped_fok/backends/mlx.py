@@ -1068,6 +1068,7 @@ class MLXBackend(FOKBackend):
         base_payload: dict[str, Any],
         *,
         channel: int | None = None,
+        fok_prefill: str | None = None,
     ) -> dict[int, float]:
         """Run a KV-cached Probe Bus evaluation on Apple Silicon GPU (< 0.1 ms)."""
         if self.sidecars is None or self.sidecars.skill_probe_w is None:
@@ -1075,8 +1076,11 @@ class MLXBackend(FOKBackend):
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(base_payload)
             cache = self._prefill_with_snapshot(prefix_ids)
+            probe_ids = self._encode_raw(fok_prefill) if fok_prefill is not None else self._pf_mm_ids
+            if len(probe_ids) > 1:
+                self._prefill_chunks(probe_ids[:-1], cache)
             _, _, diag = self._forward_fok_probe_step(
-                self._pf_mm_ids,
+                probe_ids[-1:],
                 cache,
                 has_memories=False,
                 enable_skill_gate=True,

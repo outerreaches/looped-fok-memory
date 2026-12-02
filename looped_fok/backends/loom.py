@@ -758,6 +758,7 @@ class LoomBackend(FOKBackend):
         base_payload: dict[str, Any],
         *,
         channel: int | None = None,
+        fok_prefill: str | None = None,
     ) -> dict[int, float]:
         """Run a lightweight KV-cached Probe Bus query (`gate_mode=6` sweep or `gate_mode=7` targeted check)."""
         _, num_probes = self._detect_bank_dims()
@@ -768,6 +769,8 @@ class LoomBackend(FOKBackend):
         req["stream"] = True
         req["max_tokens"] = 1
         req["fok_ctrl"] = pack_bus_sweep_ctrl() if channel is None else pack_bus_target_ctrl(channel)
+        if fok_prefill is not None:
+            req["fok_prefill"] = fok_prefill
         stream = self._post_stream_managed(req, use_session=True, use_pending_ckpt=True)
         hits: dict[int, float] = {}
         try:

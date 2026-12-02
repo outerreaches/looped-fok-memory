@@ -108,7 +108,14 @@ class _LayeredFakeBackend(FOKBackend):
         )
         return self._sse(f"replay(slot={slot},slot_b={slot_b},mem={mem_scale})")
 
-    def probe_bus(self, base_payload: dict[str, Any], *, channel: int | None = None) -> dict[int, float]:
+    def probe_bus(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        channel: int | None = None,
+        fok_prefill: str | None = None,
+    ) -> dict[int, float]:
+        self.last_bus_prefill = fok_prefill
         if channel is not None:
             return {channel: self.bus_hits_by_channel[channel]} if channel in self.bus_hits_by_channel else {}
         return dict(self.bus_hits_by_channel)
@@ -284,6 +291,57 @@ class TestProbeBusAndLayering(unittest.TestCase):
                     mcp_client,
                 )
                 self.assertIn('"autopilot"', rel_r["result"]["content"][0]["text"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+    def test_end_thinking_needs_verify_sidecar_e2e(self) -> None:
+        """Verify ch=16 (`needs_verify`) intercepts right at </thought> and injects verified note via KV-safe fok_prefill."""
+        manifest = BankManifest.memory_only()
+        backend = _LayeredFakeBackend()
+
+        def _sse_think_then_answer(think_s: str, ans_s: str) -> ByteLineStream:
+            c1 = json.dumps({"choices": [{"index": 0, "delta": {"reasoning_content": think_s}, "finish_reason": None}]})
+            c2 = json.dumps({"choices": [{"index": 0, "delta": {"content": ans_s}, "finish_reason": None}]})
+            done = json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            return ListByteStream([f"data: {c1}\n\n".encode(), f"data: {c2}\n\n".encode(), f"data: {done}\n\n".encode(), b"data: [DONE]\n\n"])
+
+        backend.probe_turn = lambda *a, **kw: ProbeStreamResult(
+            signal=FOKSignal(did_read=False, did_write=False),
+            prebuffered_sse=[],
+            stream=_sse_think_then_answer("Not sure if pin 5 is SCL or GND without checking datasheet.", "Maybe pin 5 is SCL?"),
+        )
+        backend.bus_hits_by_channel = {16: 3.4}
+
+        with tempfile.TemporaryDirectory() as td:
+            state = FOKProxyState(
+                upstream_url="http://127.0.0.1:1",
+                upstream_model="fake",
+                public_model="Inkling-2-Mini",
+                store_path=Path(td) / "mem.db",
+                enable_skills=True,
+                backend=backend,
+                manifest=manifest,
+            )
+            state.probe_bus.register_sidecar("verify", lambda ctx: f"[FOK_VERIFY: INA219 pin 5 = VS (verified for {len(ctx['thinking'])}c thought)]")
+            state.probe_bus.set_enabled("needs_verify", True)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({"model": "Inkling-2-Mini", "messages": [{"role": "user", "content": "What is pin 5 of INA219?"}]}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    res = json.loads(r.read().decode())
+                self.assertIn("replay(", res["choices"][0]["message"]["content"])
+                self.assertIn("Not sure if pin 5", backend.last_bus_prefill)
+                self.assertIn("[FOK_VERIFY: INA219 pin 5 = VS", backend.replay_calls[-1]["fok_prefill"])
             finally:
                 srv.shutdown()
                 srv.server_close()

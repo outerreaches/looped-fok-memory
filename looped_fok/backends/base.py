@@ -163,6 +163,7 @@ class FOKBackend(ABC):
         base_payload: dict[str, Any],
         *,
         channel: int | None = None,
+        fok_prefill: str | None = None,
     ) -> dict[int, float]:
         """Optional: run a KV-cached Probe Bus query (sweep Rows 12..31 if channel is None, else targeted channel 0..31)."""
         return {}

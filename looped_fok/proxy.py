@@ -1353,6 +1353,99 @@ def make_handler(state: FOKProxyState):
                 return
             self._send_json(404, {"error": "not_found"})
 
+        def _maybe_intercept_end_thinking(
+            self,
+            upstream_resp,
+            *,
+            base_payload: dict[str, Any],
+            user_text: str,
+            scope_str: str,
+            prebuffered: list[bytes] | None = None,
+            active_slot: int | None = None,
+            active_scale: float = 0.0,
+        ):
+            """If any `end_thinking` Probe Bus channel (e.g. ch=16 `needs_verify`) is armed,
+            inspect the reasoning tail right before the first visible `content` token.
+            If a channel fires and yields a sidecar hint or capability switch, transparently
+            resume via KV-safe `fok_prefill`; otherwise yield the original stream untouched.
+            """
+            et_channels = state.probe_bus.active_channels_for_trigger("end_thinking")
+            if not et_channels:
+                return upstream_resp, prebuffered, False
+
+            buffered: list[bytes] = list(prebuffered or [])
+            thinking_parts: list[str] = []
+            saw_content = False
+
+            def _scan_line(raw_line: bytes) -> bool:
+                nonlocal saw_content
+                s = raw_line.decode("utf-8", "ignore").strip()
+                if not s.startswith("data:") or s[5:].strip() == "[DONE]":
+                    return False
+                try:
+                    obj = json.loads(s[5:].strip())
+                    ch0 = (obj.get("choices") or [None])[0]
+                    d = (ch0 or {}).get("delta") or {}
+                    if d.get("reasoning_content"):
+                        thinking_parts.append(str(d["reasoning_content"]))
+                    if d.get("content"):
+                        saw_content = True
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            for b in buffered:
+                if _scan_line(b):
+                    break
+            if not saw_content:
+                for raw_line in upstream_resp:
+                    buffered.append(raw_line)
+                    if _scan_line(raw_line):
+                        break
+
+            thinking_text = "".join(thinking_parts).strip()
+            if not saw_content or not thinking_text:
+                return upstream_resp, buffered, False
+
+            pf = f"<|message_model|><|content_thinking|>{thinking_text}"
+            et_hits: dict[int, float] = {}
+            for sp_ch in et_channels:
+                et_hits.update(state.backend.probe_bus(base_payload, channel=sp_ch.channel, fok_prefill=pf))
+            et_res = state.probe_bus.dispatch_hits(
+                "end_thinking",
+                et_hits,
+                {"scope": scope_str, "user_text": user_text, "thinking": thinking_text},
+            )
+            if not et_res.has_actions:
+                return upstream_resp, buffered, False
+
+            LOG.info(
+                "Probe Bus [end_thinking] triggered: channels=%s hints=%d switch=%s style=%s",
+                et_res.fired_channels, len(et_res.prefill_hints), et_res.switch_slot, et_res.layer_style,
+            )
+            upstream_resp.close()
+            note_block = "\n".join(et_res.prefill_hints)
+            resume_pf = f"{pf}\n{note_block}\n" if note_block else f"{pf}\n"
+            slot_a = active_slot if active_slot is not None else state.memory_slot_id
+            scale_a = active_scale if active_slot is not None else 0.0
+            slot_b = None
+            scale_b = 0.0
+            if et_res.switch_slot:
+                sw = state.manifest.skill_by_name(et_res.switch_slot)
+                if sw is not None:
+                    slot_a, scale_a = sw.slot, sw.scale
+            if et_res.layer_style:
+                st = state.manifest.skill_by_name(et_res.layer_style)
+                if st is not None and st.slot != slot_a:
+                    slot_b, scale_b = st.slot, st.scale
+            kw: dict[str, Any] = {"slot": slot_a, "scale": scale_a, "fok_prefill": resume_pf}
+            if slot_b is not None:
+                kw["slot_b"] = slot_b
+                kw["scale_b"] = scale_b
+            resumed = state.backend.open_adapter_replay(base_payload, **kw)
+            return resumed, None, True
+
         def _stream_passthrough(
             self,
             upstream_resp,
@@ -2008,16 +2101,26 @@ def make_handler(state: FOKProxyState):
                     return
 
                 # Either pure (0,0) OR backend already applied the skill cartridge in-pass (zero replay!)
+                active_stream, active_prebuf, _ = self._maybe_intercept_end_thinking(
+                    probe.stream,
+                    base_payload=base_payload,
+                    user_text=user_text,
+                    scope_str=scope_str,
+                    prebuffered=probe.prebuffered_sse,
+                    active_slot=chosen_skill.slot if chosen_skill else None,
+                    active_scale=(chosen_scale_a if chosen_scale_a is not None else chosen_skill.scale) if chosen_skill else 0.0,
+                )
                 if want_stream:
-                    self._stream_passthrough(probe.stream, prebuffered=probe.prebuffered_sse)
+                    self._stream_passthrough(active_stream, prebuffered=active_prebuf)
                 else:
                     try:
                         def _iter_all():
-                            yield from probe.prebuffered_sse
-                            yield from probe.stream
+                            if active_prebuf:
+                                yield from active_prebuf
+                            yield from active_stream
                         self._send_json(200, self._collect_non_stream(_iter_all()))
                     finally:
-                        probe.close()
+                        active_stream.close()
                 return
 
             # Close token-0 probe stream immediately for (1,0), (0,1), or (1,1)
