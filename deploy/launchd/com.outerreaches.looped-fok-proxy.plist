@@ -20,6 +20,8 @@
         <string>/Users/YOUR_USER/Workspace/looped-fok-mac/sidecars/fok_bank_coding.gguf</string>
         <string>--fok-adapter</string>
         <string>/Users/YOUR_USER/Workspace/looped-fok-mac/sidecars/fok_skill_bank_4slot_h1024.gguf</string>
+        <string>--cartridge-dir</string>
+        <string>/Users/YOUR_USER/.local/share/looped-fok/cartridges</string>
         <string>--public-model</string>
         <string>inkling-fok-memory</string>
         <string>--default-temperature</string>
@@ -27,6 +29,7 @@
         <string>--default-top-p</string>
         <string>1.0</string>
         <string>--enable-skills</string>
+        <string>--dashboard</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
