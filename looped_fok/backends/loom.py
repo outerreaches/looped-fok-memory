@@ -97,12 +97,15 @@ def pack_bus_sweep_ctrl() -> int:
 
 
 def pack_bus_target_ctrl(channel: int) -> int:
-    """Pack `magic=0x6, gate_mode=7` control word for targeted single-channel Probe Bus check (ch 0..31 -> 200023)."""
+    """Pack `magic=0x6, gate_mode=4` (or `12` for ch>=16) control word for targeted single-channel Probe Bus check (ch 0..31 -> 200023).
+
+    Uses gate_mode=4 (not 7) so it never collides with Stage D.2 Write-Only (`gate_mode=7` / `15=7|8`).
+    """
     if not (0 <= channel < 32):
         raise ValueError(f"Probe Bus channel must be in 0..31; got {channel}")
     lo = channel & 0xF
     hi = (channel >> 4) & 0x1
-    gm = 7 | (hi << 3)
+    gm = 4 | (hi << 3)
     return pack_ctrl(alpha=0.0, vec_id=lo, gate_mode=gm, scope=0, reader_slot=0, is_lin=0)
 
 

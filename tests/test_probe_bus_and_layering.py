@@ -164,7 +164,8 @@ class TestProbeBusAndLayering(unittest.TestCase):
         for ch in (0, 12, 15, 16, 20, 31):
             t = pack_bus_target_ctrl(ch) & 0xFFFFFFFF
             self.assertEqual((t >> 28) & 0xF, 0x6)
-            self.assertEqual((t >> 20) & 0x7, 7)
+            self.assertEqual((t >> 20) & 0x7, 4)
+            self.assertNotIn((t >> 20) & 0xF, (7, 15))
             decoded_ch = ((t >> 16) & 0xF) | ((((t >> 23) & 0x1)) << 4)
             self.assertEqual(decoded_ch, ch)
 
