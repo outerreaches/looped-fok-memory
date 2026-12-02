@@ -10,6 +10,7 @@ from .backends import (
     pack_adapter_ctrl,
     pack_ctrl,
 )
+from .cartridges import CartridgeManager, build_fokpkg_v2, verify_fokpkg_v2
 from .client import UnifiedFOKClient
 from .manifest import BankManifest, SidecarArtifact, SkillSlotSpec
 from .sqlite_store import SQLiteMemoryStore
@@ -27,6 +28,7 @@ __all__ = [
     "BankManifest",
     "CATEGORY_LIST",
     "CATEGORY_TOKENS",
+    "CartridgeManager",
     "FOKBackend",
     "FOKSignal",
     "GeneralMemoryStore",
@@ -39,7 +41,9 @@ __all__ = [
     "SkillSlotSpec",
     "UNIFIED_TOKENS",
     "UnifiedFOKClient",
+    "build_fokpkg_v2",
     "create_backend",
     "pack_adapter_ctrl",
     "pack_ctrl",
+    "verify_fokpkg_v2",
 ]

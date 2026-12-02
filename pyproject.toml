@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "looped-fok-memory"
-version = "0.4.0"
-description = "Unified On-GPU Read+Write FOK Memory & Multi-Slot Capability Cartridges for Looped Transformers"
+version = "0.5.0"
+description = "Unified On-GPU Read+Write FOK Memory & Hot-Swappable Capability Cartridges for Looped Transformers"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -17,6 +17,9 @@ dependencies = [
 looped-fok = "looped_fok.cli:main"
 
 [project.optional-dependencies]
+cartridges = [
+    "gguf>=0.10",
+]
 mlx = [
     "mlx>=0.20; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "gguf>=0.10",

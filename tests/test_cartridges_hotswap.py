@@ -31,9 +31,9 @@ from looped_fok.cartridges import (
 from looped_fok.manifest import BankManifest
 from looped_fok.proxy import (
     FOKProxyState,
-    build_probe_payload,
     extract_effective_user_text,
     make_handler,
+    normalize_loom_payload,
 )
 from looped_fok.sqlite_store import SQLiteMemoryStore
 from looped_fok.store import MemoryItem, ScopePolicyFilter
@@ -157,10 +157,17 @@ class _MockHotSwapBackend(FOKBackend):
         return {"mode": "mock_swap", "slot": slot, "name": name}
 
 
-def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
     data = json.dumps(body).encode() if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req_headers = {"Content-Type": "application/json"} if data is not None else {}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read().decode())
@@ -351,13 +358,13 @@ class TestHotSwapCartridges(unittest.TestCase):
             extract_effective_user_text(msgs),
             "Create a self-contained Three.js voxel lighthouse HTML page.",
         )
-        probe_p, reordered = build_probe_payload({"model": "m", "messages": msgs})
-        self.assertTrue(reordered)
+        norm_p, is_aux = normalize_loom_payload({"model": "m", "messages": msgs}, "m")
+        self.assertFalse(is_aux)
+        self.assertEqual([m["role"] for m in norm_p["messages"]], ["system", "system", "system", "user"])
         self.assertEqual(
-            probe_p["messages"][-1]["content"],
+            norm_p["messages"][-1]["content"],
             "Create a self-contained Three.js voxel lighthouse HTML page.",
         )
-        self.assertEqual(len(probe_p["messages"]), 4)
 
         # Verify proxy passes reordered tail to probe_turn while preserving untouched base_payload on (0,0) passthrough!
         with tempfile.TemporaryDirectory() as td:
@@ -545,6 +552,164 @@ class TestHotSwapCartridges(unittest.TestCase):
         self.assertEqual(meta["cal_tp"], 4)
         self.assertTrue(np.allclose(w_cal, w_raw * meta["gamma"], rtol=1e-4, atol=1e-5))
         self.assertAlmostEqual(b_cal, meta["gamma"] * b_raw + meta["delta"], places=4)
+
+    def test_reference_lexical_gate_rejects_stopwords_and_substrings(self) -> None:
+        """Stopwords and accidental substrings must not trigger reference cartridge injection."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shelf = tmp_path / "shelf"
+            shelf.mkdir()
+            db_p = _make_ref_db(
+                tmp_path / "forge.db",
+                "ref:cartridge-forge",
+                [
+                    (
+                        "fokpkg_v2_bundle_format",
+                        "Pack adapter.gguf and memories.db into a SHA-256 verified fokpkg archive for hot swapping.",
+                        ["fokpkg", "bundle", "sha256"],
+                    )
+                ],
+            )
+            build_fokpkg_v2(
+                shelf / "cartridge-forge.fokpkg",
+                name="cartridge-forge",
+                scope="ref:cartridge-forge",
+                kind="reference_only",
+                recommended_scale=0.0,
+                memories_db=db_p,
+            )
+            mgr = CartridgeManager(manifest=BankManifest.default(), cartridge_dir=shelf)
+            try:
+                mgr.mount_reference("cartridge-forge")
+                # Casual prompt containing only stopwords ("how", "can", "you", "for", "this") & substring ("car" in "cartridge")
+                blk_casual, meta_casual = mgr.retrieve_reference_context("How can you fix my car for this weekend?")
+                self.assertEqual(blk_casual, "")
+                self.assertEqual(meta_casual, [])
+
+                # Real domain query triggers cleanly via key-specific token or >=2 content hits
+                blk_hit, meta_hit = mgr.retrieve_reference_context("How do I build a fokpkg bundle?")
+                self.assertIn("fokpkg_v2_bundle_format", blk_hit)
+                self.assertEqual(len(meta_hit), 1)
+            finally:
+                mgr.close()
+
+    def test_cartridge_state_persistence_and_stale_pin_reset_on_swap(self) -> None:
+        """Runtime config persists across restarts via cartridge_state.json; swapping out a pinned slot clears the pin."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shelf = tmp_path / "shelf"
+            shelf.mkdir()
+            db_ref = _make_ref_db(
+                tmp_path / "ref.db",
+                "ref:forge",
+                [("fokpkg_rule", "Always run high/16384 gate.", ["fokpkg"])],
+            )
+            build_fokpkg_v2(
+                shelf / "forge.fokpkg", name="forge", scope="ref:forge", kind="reference_only",
+                recommended_scale=0.0, memories_db=db_ref,
+            )
+            g_rf = _make_adapter_gguf(tmp_path / "rf.gguf", h=16, seed=99)
+            build_fokpkg_v2(
+                shelf / "rf-microwave.fokpkg", name="rf-microwave", scope="domain:rf", kind="skill",
+                recommended_scale=0.8, adapter_gguf=g_rf,
+            )
+
+            # Session 1: configure enable_skills, pin rust, tweak scale, mount ref, then close
+            backend1 = _MockHotSwapBackend()
+            state1 = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=False, backend=backend1, manifest=BankManifest.default(), cartridge_dir=shelf,
+            )
+            state1.enable_skills = True
+            state1.cartridges.save_state(enable_skills=True)
+            state1.cartridges.set_pinned_skill("rust")
+            state1.cartridges.set_slot_scale(1, 0.75)
+            state1.cartridges.mount_reference("forge")
+            state1.close()
+
+            # Session 2: boot with enable_skills=False -> must restore enable_skills=True, pin, scale, and ref!
+            backend2 = _MockHotSwapBackend()
+            state2 = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=False, backend=backend2, manifest=BankManifest.default(), cartridge_dir=shelf,
+            )
+            try:
+                self.assertTrue(state2.enable_skills)
+                self.assertEqual(state2.cartridges.pinned_skill, "rust")
+                self.assertAlmostEqual(state2.manifest.skill_by_name("rust").scale, 0.75)
+                snap2 = state2.cartridges.snapshot(enable_skills=state2.enable_skills)
+                self.assertEqual([r["name"] for r in snap2["mounted_references"]], ["forge"])
+
+                # Swapping rf-microwave into Slot 1 (evicting pinned rust) MUST clear pinned_skill to None!
+                state2.cartridges.swap_gpu_slot("rf-microwave", 1, scale=0.8)
+                self.assertIsNone(state2.cartridges.pinned_skill)
+            finally:
+                state2.close()
+
+    def test_path_redaction_and_doctor_cartridge_health(self) -> None:
+        """api_key/redact hides host paths in cartridge snapshots; `doctor` flags swap errors."""
+        import io
+        from contextlib import redirect_stdout
+        from looped_fok.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            shelf = tmp_path / "shelf"
+            shelf.mkdir()
+            db_ref = _make_ref_db(tmp_path / "ref.db", "ref:x", [("k", "v", ["t"])])
+            build_fokpkg_v2(
+                shelf / "refx.fokpkg", name="refx", scope="ref:x", kind="reference_only",
+                recommended_scale=0.0, memories_db=db_ref,
+            )
+            backend = _MockHotSwapBackend()
+            state = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=True, backend=backend, manifest=BankManifest.default(),
+                cartridge_dir=shelf, api_key="secret-k",
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                code, cart = _http_json(
+                    f"{base_url}/fok/cartridges",
+                    headers={"Authorization": "Bearer secret-k"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(cart["cartridge_dir"], "")
+                self.assertEqual(cart["shelf"][0]["path"], "refx.fokpkg")
+
+                # Doctor passes when healthy
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["doctor", "--url", base_url, "--api-key", "secret-k"])
+                self.assertEqual(rc, 0)
+                doc_ok = json.loads(buf.getvalue())
+                self.assertTrue(doc_ok["ok"])
+                c_chk = next(c for c in doc_ok["checks"] if c["check"] == "cartridges")
+                self.assertTrue(c_chk["ok"])
+
+                # Doctor fails loudly when last_swap_error is present
+                state.cartridges._last_swap_error = {"error": "409 wedged"}
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = cli_main(["doctor", "--url", base_url, "--api-key", "secret-k"])
+                self.assertEqual(rc2, 1)
+                doc_bad = json.loads(buf2.getvalue())
+                self.assertFalse(doc_bad["ok"])
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+
+    def test_dashboard_ops_lock_gates_cartridge_mutations(self) -> None:
+        """Dashboard HTML gates Cartridge Bay mutations behind OPS UNLOCKED."""
+        from looped_fok.dashboard import render_dashboard_html
+
+        html = render_dashboard_html(require_auth=False)
+        self.assertIn("function requireOpsUnlocked()", html)
+        self.assertGreaterEqual(html.count("if (!requireOpsUnlocked()) return;"), 4)
 
 
 if __name__ == "__main__":

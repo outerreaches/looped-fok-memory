@@ -549,7 +549,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
         <div class="panel-tab"><span>MEMORY BANK</span><span class="jp">記憶庫</span></div>
         <div class="panel-hdr-right">
           <span id="memCountLbl">0 ACTIVE</span>
-          <button class="btn" id="btnOps" title="Unlock add/edit/delete controls">OPS LOCKED</button>
+          <button class="btn" id="btnOps" title="Unlock memory CRUD and cartridge bay write controls">OPS LOCKED</button>
         </div>
       </div>
       <div class="panel-body">
@@ -1355,7 +1355,15 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
     el.textContent = msg;
   }
 
+  function requireOpsUnlocked() {
+    if (state.opsUnlocked) return true;
+    setCartMsg('OPS LOCKED — CLICK "OPS LOCKED" TO UNLOCK CARTRIDGE CONTROLS', true);
+    if (state.snap) renderCartridgeBay(state.snap);
+    return false;
+  }
+
   document.getElementById('btnToggleSkills').addEventListener('click', async () => {
+    if (!requireOpsUnlocked()) return;
     const cur = !!(state.snap && state.snap.enable_skills);
     setCartMsg(cur ? 'DISARMING SKILLS...' : 'ARMING SKILLS...');
     const r = await fetch('/fok/cartridges/config', {
@@ -1369,6 +1377,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
   });
 
   document.getElementById('selPinSkill').addEventListener('change', async (e) => {
+    if (!requireOpsUnlocked()) return;
     const val = e.target.value;
     setCartMsg(`SETTING ROUTE -> ${val.toUpperCase()}...`);
     const r = await fetch('/fok/cartridges/config', {
@@ -1399,6 +1408,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
 
   document.getElementById('slotList').addEventListener('change', async (e) => {
     if (!e.target.classList.contains('slot-slider')) return;
+    if (!requireOpsUnlocked()) return;
     const sl = e.target.dataset.slot;
     const val = Number(e.target.value);
     const r = await fetch('/fok/cartridges/config', {
@@ -1414,6 +1424,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
   document.getElementById('shelfList').addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
+    if (!requireOpsUnlocked()) return;
     const act = btn.dataset.act;
     const name = btn.dataset.name;
     if (act === 'mount-ref') {

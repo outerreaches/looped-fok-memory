@@ -33,19 +33,22 @@
    - **Loom Named Checkpoint Rewind:** Automatically pins Inkling 2 Mini's hybrid GDN recurrent + KV state before each multi-turn probe (`POST /v1/checkpoints/{name}`, `0.3 ms`) and rewinds via `X-Loom-Checkpoint` on replay — preserving **`99%+` KV+GDN cache hits** even across `100K+`-token coding sessions (with automatic `409` retry and `400` history-mismatch fallback).
    - **Automatic Post-Exploration Memory (`--auto-learn`, enabled by default):** When an agentic tool-calling loop finishes (`>= 2` tool results, `>= 240`-char summary, no further `tool_calls`), distills up to 4 durable cross-session facts asynchronously (`source: "auto_explore"`, `allow_delete=False`, strictly deduplicated against active memories). Opt out anytime with `--no-auto-learn`.
    - **Multimodal & Chunked HTTP/1.1 Support:** Preserves OpenAI `image_url` content parts verbatim and handles both `Content-Length` and `Transfer-Encoding: chunked` requests.
-6. **Stage H — Multi-Slot FOK-Gated Capability Cartridges (`--enable-skills`):** Extends the same Post-Coda SwiGLU bank to **4 on-GPU slots** (`Slot 0 = Memory`, `Slots 1–3 = Domain Skills`, `h=1024`, `28.3 MB` each) routed directly on GPU by **Pass-0 linear skill probes** (`[l_out-11; l_out-17]`, sentinel tokens `200025..200027`, zero regex; **zero-replay in-pass** on MLX). See [`docs/capability_cartridges.md`](docs/capability_cartridges.md) and [`server/README.md`](server/README.md).
+6. **Stage H & Hot-Swappable `.fokpkg` v2 Capability Cartridges (`v0.5.0`, `--enable-skills` + `--cartridge-dir`):** Extends the same Post-Coda SwiGLU bank to **hot-swappable on-GPU capability slots** (`Slot 0 = Memory`, `Slots 1–3` on Loom / up to `31` on MLX, `h=1024`, `28.3 MB` each) plus `< 2 ms` Reference-Only / Hybrid `SQLite+FTS5` cartridges, all packaged as SHA-256 verified `.fokpkg` v2 bundles.
+   - **Live GPU Hot-Swap:** Transactional `unregister → patch → register` with automatic rollback & `409`/abort recovery on Loom 0.3.0 (`~3.2 s`, zero proxy restart) and `< 15 ms` in-memory on MLX.
+   - **Startup Bank Audit & State Persistence:** On boot, cosine-matches on-disk `fok.ad_wg[1..3]` against the verified `.fokpkg` shelf and restores persisted runtime config (`cartridge_state.json`).
+   - **Read-FOK + Pinned Skill Composition & Agent-Agnostic Normalization:** Pinned or `X-Fok-Skill` header adapters compose cleanly with Read-FOK `[FOK_MEMORY]` payloads, and trailing harness wrappers (`<system-reminder>`, `Current runtime context`, etc.) are promoted to `system` ahead of the human prompt across all coding harnesses. See [`docs/capability_cartridges.md`](docs/capability_cartridges.md) and [`server/README.md`](server/README.md).
 
 ---
 
 ## Live Observatory Dashboard (`--dashboard`)
 
-Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when disabled) to launch a zero-dependency, airgap-safe live console at `/dashboard` (`--dashboard-redact` masks query previews):
+Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when disabled) to launch a zero-dependency, airgap-safe live console at `/dashboard` (`--dashboard-redact` masks query previews and host filesystem paths):
 
 ![Looped FOK Live Observatory Dashboard](docs/assets/dashboard_preview.png)
 
 - **3D Serpentine Inference Flow:** Live schematic of Inkling 2 Mini's 24 physical layers unrolled into 48 visits (`Pass 0 [h11; h17] → Pass 1 → Pass 2 → Coda MLP64 → Slots 0..3 → lm_head`), driven by real turn signals.
-- **Cartridge Bay & Quadrant Harmonics:** Real-time per-slot hit counters (`MEMORY / RUST / THREEJS / Z3`), `(0,0)/(1,0)/(0,1)/(1,1)` distribution, probe latency, and `[extractor]` / `[auto_explore]` write commit log.
-- **Memory Bank & Version Lineage:** Filter by scope, category, or search text, inspect full version history per memory, and optionally unlock CRUD (`OPS LOCKED` read-only by default).
+- **Interactive Cartridge Bay & Quadrant Harmonics:** Real-time per-slot hit counters, `(0,0)/(1,0)/(0,1)/(1,1)` distribution, probe latency, `[extractor]` / `[auto_explore]` write commit log, and (once unlocked via `OPS UNLOCKED`) live `.fokpkg` v2 shelf hot-swapping, reference mounting, skill arming/pinning, and per-slot scale sliders.
+- **Memory Bank & Version Lineage:** Filter by scope, category, or search text, inspect full version history per memory, and optionally unlock write controls (`OPS LOCKED` read-only by default for both memory CRUD and cartridge mutations).
 
 ---
 
@@ -80,14 +83,17 @@ Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when di
 - **Loom Named Checkpoint Rewind (14K-token live benchmark, `v0.4.0`):** Preserved **`14,119 / 14,138` (`99.87%`)** cached tokens on Write-FOK `(0, 1)` replays and **`14,112 / 14,258` (`98.98%`)** on Read-FOK `(1, 0)` replays (`~180 ms` probe + `~180 ms` rewind) vs. rewinding to `8,192` tokens without checkpointing; confirmed live on `68K+`-char `dsh-web` sessions (`261 ms` probe + `217 ms` rewind).
 - **6-Session Cross-Process `dsh headless` Reasoning (`meridian-ingest`):** Across 6 independent `dsh` invocations (zero shared harness history), learned runtime/security/schedule constraints (`S1`), stayed silent on ephemeral Q&A (`S2`), caught all 3 hidden violations in a teammate's PR (`S3`), synthesized 4 constraints (`S4`), atomically updated RAM (`256 MiB → 1 GiB`) and tombstoned the freeze (`S5`), and re-reasoned with zero stale ghosting (`S6`).
 
-### 4. Stage H — FOK-Gated Capability Cartridges (`h=1024`, `28.3 MB` / slot)
+### 4. Stage H — FOK-Gated Capability Cartridges (`h=1024`, `28.3 MB` / slot & `.fokpkg` v2)
 
-| Domain | Training Data | Held-Out Result (Oracle-Graded) | Pass-0 Router (Multi-Turn + Hard-Neg CV AUC) | Artifact |
-| :--- | :--- | :--- | :---: | :--- |
-| **Rust Systems v2 (`Slot 1`)** | 82 `PASS_ALL` Kimi K3.1 Pro (`37.3K` tok) | `n=25`: **`clippy_clean@1`: `64% → 92%` (`+28 pp`, beats K3.1 Pro `88%`)**; `test_pass@1`: **`76% → 96%`** (ties K3.1 Pro) | `0.9975` (`0` FP on iron `"rust"` & C++/Go) | [`fok_skill_rust_v2_h1024.gguf`](https://huggingface.co/outerreaches/inkling-2-mini-looped-fok-sidecars) |
-| **Voxel Three.js (`Slot 2`)** | 31 DS4.1 Flash scenes (`248.8K` tok) | `12/12` zero-error first-shot generalization renders; Val CE `1.34 → 0.87` | `1.0000` (`0/450` FP) | *(reproducible via guide)* |
-| **Z3 SMT (`Slot 3`)** | 38 `PASS_ALL` Kimi K3.1 Pro (`11.8K` tok) | `n=25`: **`verify_pass@1`: `60% → 80%` (`+20 pp`, 62.5% gap closed)** | `0.99997` (`0/405` FP) | *(reproducible via guide)* |
-| **Compiled RAG Boundary (`KestrelMesh v3.4`)** | 87 synthetic SDK QA pairs (`4.8K` tok) | **Clean negative:** Post-Coda `1/30 (3.3%)` vs. Top-2 BM25 RAG `21/30 (70.0%)` — confirms Post-Coda is for **skills**, while Pass-0 FOK (`1.0000` AUC) + KV payload is for **facts** | `1.0000` | See [`docs/capability_cartridges.md`](docs/capability_cartridges.md) |
+| Domain | Kind | Training / Reference Data | Held-Out Result (Oracle-Graded) | Pass-0 Router (Hard-Neg CV AUC) |
+| :--- | :---: | :--- | :--- | :---: |
+| **Rust Systems v2** | `skill` | 82 `PASS_ALL` Kimi K3.1 Pro (`37.3K` tok) | `n=25`: **`clippy_clean@1`: `64% → 92%` (`+28 pp`, beats K3.1 Pro `88%`)**; `test_pass@1`: **`76% → 96%`** | `0.9975` (`0` FP on iron `"rust"` & C++/Go) |
+| **Voxel Three.js** | `skill` | 31 DS4.1 Flash scenes (`248.8K` tok) | `12/12` zero-error first-shot generalization renders; Val CE `1.34 → 0.87` | `1.0000` (`0/450` FP) |
+| **Z3 SMT** | `skill` | 38 `PASS_ALL` Kimi K3.1 Pro (`11.8K` tok) | `n=25`: **`verify_pass@1`: `60% → 80%` (`+20 pp`, 62.5% gap closed)** | `0.99997` (`0/405` FP) |
+| **RF & Microwave (`ngspice-42`)** | `hybrid` | 22 RF cards + 45 `PASS_ALL` traces | `n=20` live S-param oracle: **`C1 10% → C2 45% → C4b (sc=0.8) 60%` (`+50 pp` vs Base, `+15 pp` vs Ref, super-additive)** | `1.0000` (`0/10` FP) |
+| **Human-Writing / Anti-Slop v2** | `style` | 619 human posts + unlikelihood margin loss | `n=25` (`high/16K`): **`PASS_ALL` `7×` (`4% → 28%`), `voice_clean` `10×` (`4% → 40%`), `-63%` faster** | `1.0000` |
+| **Cartridge Forge (Meta)** | `reference_only` | 16 operational recipe cards | `n=16` (`high/16K` live exec oracle): **`68.8% → 81.2%` (`+12.5 pp`, `-30.6%` wall, `14.9 KB` `.fokpkg`)** | FTS5 lexical gate |
+| **Compiled RAG Boundary (`KestrelMesh`)** | *(ablation)* | 87 synthetic SDK QA pairs (`4.8K` tok) | **Clean negative:** Post-Coda `1/30 (3.3%)` vs. Top-2 BM25 RAG `21/30 (70.0%)` — confirms Post-Coda is for **skills**, while `[FOK_MEMORY]` is for **facts** | `1.0000` |
 
 ### 5. Cross-Platform Backend Parity (`v0.4.0`: AMD ROCm Loom vs. Apple Silicon MLX)
 
@@ -114,8 +120,8 @@ Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when di
 ## Quickstart
 
 ```bash
-pip install -e ".[dev]"
-python3 -m unittest discover -s tests -v   # 25/25 unit & integration tests
+pip install -e ".[cartridges,dev]"
+python3 -m unittest discover -s tests -v   # 36/36 unit & integration tests
 ```
 
 ### Option A — Linux / AMD ROCm (`--backend loom`)
@@ -128,10 +134,12 @@ looped-fok serve \
   --model inkling-stage-e \
   --public-model inkling-fok-memory \
   --store ~/.local/share/looped-fok/memories.db \
+  --cartridge-dir ~/.local/share/looped-fok/cartridges \
+  --loom-deploy-json /path/to/deploy_multislot_prod.json \
   --top-k 8 --write-top-k 12 \
   --default-temperature 1.0 --default-top-p 1.0 \
+  --enable-skills \
   --dashboard          # optional: live observatory UI at http://127.0.0.1:8190/dashboard
-  # --enable-skills    # optional: Stage H on-GPU Pass-0 skill routing (Slots 1-3)
   # --no-auto-learn    # optional: disable automatic post-exploration memory distillation
 ```
 
@@ -144,18 +152,24 @@ looped-fok serve \
   --model mlx-community/Inkling-2-Mini-4bit \
   --fok-bank ./fok-sidecars/fok_bank_coding.gguf \
   --fok-adapter ./fok-sidecars/fok_coda_adapter.gguf \
+  --cartridge-dir ~/.local/share/looped-fok/cartridges \
   --public-model inkling-fok-memory \
   --default-temperature 1.0 --default-top-p 1.0 \
+  --enable-skills \
   --dashboard
 ```
 
-*(Pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 checks, and `--dashboard-redact` to hide query previews in the observatory UI.)*
+*(Pass `--bank-manifest deploy/bank_4slot.example.json --verify-artifacts` for declarative slot definitions and fail-closed SHA-256 checks, and `--dashboard-redact` to hide query previews and host filesystem paths in the observatory UI.)*
 
-### CLI Diagnostics, Memory Management & Cross-Backend Parity
+### CLI Diagnostics, Cartridge Hot-Swapping & Memory Management
 
 ```bash
 looped-fok doctor --url http://127.0.0.1:8190
 looped-fok parity --url http://127.0.0.1:8190 --enable-skills
+looped-fok cartridges list
+looped-fok cartridges mount cartridge-forge                       # <2 ms reference hot-mount
+looped-fok cartridges mount rf-microwave --slot 2 --scale 0.8     # ~3 s Loom / <15 ms MLX GPU hot-swap
+looped-fok cartridges config --enable-skills true --pin auto
 looped-fok mem list --store ~/.local/share/looped-fok/memories.db
 looped-fok mem search "podman" --store ~/.local/share/looped-fok/memories.db
 looped-fok mem history m_01 --store ~/.local/share/looped-fok/memories.db

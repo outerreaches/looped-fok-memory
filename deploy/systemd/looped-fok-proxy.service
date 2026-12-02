@@ -1,9 +1,11 @@
 [Unit]
-Description=Looped FOK OpenAI-Compatible Memory Proxy (port 8190)
+Description=Looped FOK OpenAI-Compatible Memory & Cartridge Proxy (port 8190)
 After=network-online.target
 
 [Service]
 Type=simple
+# Uncomment to protect LAN-exposed deployments with a Bearer token (`chmod 600` file):
+# EnvironmentFile=%h/.config/looped-fok/proxy.env
 ExecStart=%h/.local/bin/looped-fok serve \
   --backend loom \
   --host 127.0.0.1 --port 8190 \
@@ -11,9 +13,11 @@ ExecStart=%h/.local/bin/looped-fok serve \
   --model inkling-stage-e \
   --public-model inkling-fok-memory \
   --store %h/.local/share/looped-fok/memories.db \
+  --cartridge-dir %h/.local/share/looped-fok/cartridges \
   --top-k 8 --write-top-k 12 \
   --default-temperature 1.0 --default-top-p 1.0 \
-  --enable-skills
+  --enable-skills \
+  --dashboard
 Restart=on-failure
 RestartSec=3s
 

@@ -245,34 +245,6 @@ def extract_effective_user_text(norm_msgs: list[dict[str, Any]]) -> str:
     return fallback
 
 
-def build_probe_payload(base_payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Ensure the real human user request sits at the Pass-0 tap boundary when harnesses append wrappers.
-
-    Only inspects the trailing contiguous run of `role == "user"` messages. If trailing harness
-    wrappers (e.g. `<system-reminder>`, `Current runtime context`) follow the real human turn,
-    reorders ONLY that trailing user run as `[wrappers..., real_user_msgs...]` on a shallow copy
-    for `probe_turn`. Returns `(probe_payload, was_reordered)`.
-    """
-    msgs = base_payload.get("messages") or []
-    if len(msgs) < 2 or msgs[-1].get("role") != "user":
-        return base_payload, False
-    # Find start of trailing contiguous user-role block
-    start = len(msgs) - 1
-    while start > 0 and msgs[start - 1].get("role") == "user":
-        start -= 1
-    tail = msgs[start:]
-    if len(tail) < 2 or not is_harness_wrapper_text(extract_user_text(tail[-1])):
-        return base_payload, False
-    wrappers = [m for m in tail if is_harness_wrapper_text(extract_user_text(m))]
-    humans = [m for m in tail if not is_harness_wrapper_text(extract_user_text(m))]
-    if not humans or not wrappers:
-        return base_payload, False
-    reordered_msgs = list(msgs[:start]) + wrappers + humans
-    probe_payload = dict(base_payload)
-    probe_payload["messages"] = reordered_msgs
-    return probe_payload, True
-
-
 def analyze_tool_exploration(norm_msgs: list[dict[str, Any]]) -> tuple[int, str, list[str]]:
     """Count tool results since the last user turn and extract the triggering user text + invoked tool names."""
     if not norm_msgs or norm_msgs[-1].get("role") != "tool":
@@ -596,6 +568,11 @@ class FOKProxyState:
             cartridge_dir=cartridge_dir,
             backend=self.backend,
         )
+        # Restore persisted runtime toggles when CLI did not explicitly force --enable-skills
+        if not self.enable_skills and self.cartridges.restored_enable_skills is True:
+            self.enable_skills = True
+        mem_slot_after = self.manifest.memory_slot()
+        self.memory_slot_scale = mem_slot_after.scale
 
     def begin_pending_write(self) -> None:
         with self._pending_cond:
@@ -1012,7 +989,7 @@ def make_handler(state: FOKProxyState):
                     "active_memories": n_act,
                     "pending_writes": state._pending_writes,
                 }
-                if not state.api_key:
+                if not (state.api_key or state.dashboard_redact_queries):
                     info["store_path"] = str(state.store_path)
                 code = 200
                 if qs.get("deep", ["0"])[0] == "1":
@@ -1023,6 +1000,8 @@ def make_handler(state: FOKProxyState):
                         code = 503
                 self._send_json(code, info)
                 return
+
+            redact_paths = bool(state.api_key or state.dashboard_redact_queries)
 
             if parsed.path == "/fok/stats":
                 caps = state.backend.capabilities()
@@ -1035,13 +1014,13 @@ def make_handler(state: FOKProxyState):
                         "supports_hot_swap": caps.supports_hot_swap,
                     },
                     "manifest": state.manifest.to_dict(),
-                    "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills),
+                    "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths),
                     "telemetry": state.telemetry.snapshot(),
                 })
                 return
 
             if parsed.path == "/fok/cartridges":
-                self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills))
+                self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths))
                 return
 
             if parsed.path == "/fok/dashboard/snapshot":
@@ -1075,7 +1054,7 @@ def make_handler(state: FOKProxyState):
                     "public_model": state.public_model,
                     "upstream_model": state.upstream_model,
                     "store_backend": type(state.store).__name__,
-                    "store_path": "" if state.api_key else str(state.store_path),
+                    "store_path": "" if redact_paths else str(state.store_path),
                     "enable_skills": state.enable_skills,
                     "auto_learn": state.auto_learn,
                     "pending_writes": state._pending_writes,
@@ -1090,7 +1069,7 @@ def make_handler(state: FOKProxyState):
                         "extra": caps.extra,
                     },
                     "manifest": state.manifest.to_dict(),
-                    "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills),
+                    "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths),
                     "telemetry": state.telemetry.snapshot(),
                     "memory_summary": {
                         "total_active": len(mem_list),
@@ -1174,9 +1153,11 @@ def make_handler(state: FOKProxyState):
                 body = self._read_json_body()
                 if body is None:
                     return
+                redact_paths = bool(state.api_key or state.dashboard_redact_queries)
                 try:
                     if "enable_skills" in body:
                         state.enable_skills = bool(body["enable_skills"])
+                        state.cartridges.save_state(enable_skills=state.enable_skills)
                     if "pinned_skill" in body:
                         state.cartridges.set_pinned_skill(body["pinned_skill"])
                     if isinstance(body.get("slot_scales"), dict):
@@ -1185,7 +1166,7 @@ def make_handler(state: FOKProxyState):
                             res_sc = state.cartridges.set_slot_scale(sl_key, float(sc_v))
                             if res_sc["slot"] == state.memory_slot_id:
                                 state.memory_slot_scale = float(res_sc["scale"])
-                    self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills))
+                    self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths))
                 except KeyError as e:
                     self._send_json(404, {"error": str(e)})
                 except (ValueError, TypeError) as e:
@@ -1438,9 +1419,10 @@ def make_handler(state: FOKProxyState):
             if parsed.path == "/fok/memories":
                 self._handle_post_memory()
                 return
+            redact_paths = bool(state.api_key or state.dashboard_redact_queries)
             if parsed.path == "/fok/cartridges/rescan":
                 items = state.cartridges.rescan()
-                self._send_json(200, {"count": len(items), "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills)})
+                self._send_json(200, {"count": len(items), "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths)})
                 return
             if parsed.path == "/fok/cartridges/mount":
                 body = self._read_json_body()
@@ -1463,7 +1445,7 @@ def make_handler(state: FOKProxyState):
                         state._health_cache = None
                     else:
                         res = state.cartridges.mount_reference(name)
-                    self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills)})
+                    self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths)})
                 except KeyError as e:
                     self._send_json(404, {"error": str(e)})
                 except (ValueError, TypeError) as e:
@@ -1483,7 +1465,7 @@ def make_handler(state: FOKProxyState):
                     self._send_json(400, {"error": "name is required"})
                     return
                 res = state.cartridges.unmount_reference(name)
-                self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills)})
+                self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths)})
                 return
             if parsed.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "not_found"})
@@ -1575,13 +1557,9 @@ def make_handler(state: FOKProxyState):
             explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
             use_gpu_skill_gate = bool(state.enable_skills and skill_hdr != "off" and explicit_skill is None and skill_hdr != "memory")
 
-            probe_payload, reordered_for_probe = build_probe_payload(base_payload)
-            if reordered_for_probe:
-                LOG.info("Reordered trailing harness wrapper messages before human request for Pass-0 probe (q=%r)", user_text[:60])
-
             try:
                 probe = state.backend.probe_turn(
-                    probe_payload,
+                    base_payload,
                     has_memories=has_mem,
                     enable_skill_gate=use_gpu_skill_gate,
                     manifest=state.manifest,
@@ -1629,7 +1607,7 @@ def make_handler(state: FOKProxyState):
                 category=routed_cat,
                 skill_slot=chosen_skill.slot if chosen_skill else None,
                 skill_source=skill_source if chosen_skill else ("ref_cartridge" if ref_meta else None),
-                in_pass=bool(chosen_skill and not ref_block and not reordered_for_probe and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
+                in_pass=bool(chosen_skill and not ref_block and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
                 scope=str(write_meta.get("scope", "default")),
                 query_preview=q_prev,
             )
@@ -1660,7 +1638,7 @@ def make_handler(state: FOKProxyState):
 
             # Quadrant (0, 0): Hybrid / Skill Dispatch, Reference-Only Cartridge, OR Zero-Copy Silent Passthrough
             if not did_read and not did_write:
-                if chosen_skill is not None and (bool(ref_block) or reordered_for_probe or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
+                if chosen_skill is not None and (bool(ref_block) or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
                     probe.close()
                     t_rep = time.perf_counter()
                     replay_payload = _with_cartridge_refs(base_payload, ref_block)
@@ -1702,24 +1680,6 @@ def make_handler(state: FOKProxyState):
                                 self._stream_passthrough(resp_ref)
                             else:
                                 self._send_json(200, self._collect_non_stream(resp_ref))
-                    except UpstreamHTTPError as e:
-                        state.telemetry.record_error("upstream")
-                        self._send_json(e.status_code, {"error": e.body})
-                    except Exception as e:
-                        state.telemetry.record_error("upstream")
-                        self._send_json(502, {"error": str(e)})
-                    return
-
-                # If we reordered trailing wrappers solely for the Pass-0 probe, stream untouched base_payload
-                # so the client's exact message ordering & multi-turn KV prefix stay 100% intact.
-                if reordered_for_probe:
-                    probe.close()
-                    try:
-                        with state.backend.open_passthrough(base_payload) as resp_orig:
-                            if want_stream:
-                                self._stream_passthrough(resp_orig)
-                            else:
-                                self._send_json(200, self._collect_non_stream(resp_orig))
                     except UpstreamHTTPError as e:
                         state.telemetry.record_error("upstream")
                         self._send_json(e.status_code, {"error": e.body})

@@ -3,11 +3,12 @@
 Unified Command-Line Interface for `looped-fok-memory` (`looped-fok`).
 
 Subcommands:
-  looped-fok serve   - Launch the OpenAI-compatible Looped FOK proxy
-  looped-fok mem     - Inspect, search, add, update, delete, history, export, import memories
-  looped-fok bank    - Inspect or SHA-256 verify a bank manifest or GGUF sidecar
-  looped-fok doctor  - Check live proxy + backend readiness, stats, and optional manifest checksums
-  looped-fok parity  - Run the cross-backend qualification & parity test suite
+  looped-fok serve      - Launch the OpenAI-compatible Looped FOK proxy
+  looped-fok mem        - Inspect, search, add, update, delete, history, export, import memories
+  looped-fok bank       - Inspect or SHA-256 verify a bank manifest or GGUF sidecar
+  looped-fok cartridges - Pack, verify, list, mount, or live hot-swap .fokpkg v2 cartridges
+  looped-fok doctor     - Check live proxy + backend + cartridge readiness, stats, and checksums
+  looped-fok parity     - Run the cross-backend qualification & parity test suite
 """
 
 from __future__ import annotations
@@ -256,13 +257,38 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             all_ok = False
             checks.append({"check": "manifest_artifacts", "ok": False, "detail": str(exc)})
 
-    for name, path in (("proxy_health_deep", "/health?deep=1"), ("models", "/v1/models"), ("stats", "/fok/stats")):
+    for name, path in (
+        ("proxy_health_deep", "/health?deep=1"),
+        ("models", "/v1/models"),
+        ("stats", "/fok/stats"),
+        ("cartridges", "/fok/cartridges"),
+    ):
         try:
             code, obj = _api_request(args.url, path, api_key=api_key, timeout=10.0)
-            ok = code == 200 and (name != "proxy_health_deep" or obj.get("status") == "ok")
+            if name == "cartridges":
+                shelf = obj.get("shelf") or []
+                invalid = [c.get("name") for c in shelf if not c.get("verified", True)]
+                swap_err = obj.get("last_swap_error")
+                ok = code == 200 and not invalid and swap_err is None
+                summary: Any = {
+                    "enable_skills": obj.get("enable_skills"),
+                    "pinned_skill": obj.get("pinned_skill"),
+                    "active_slots": [
+                        {"slot": s.get("slot"), "name": s.get("name"), "scale": s.get("scale")}
+                        for s in (obj.get("active_slots") or [])
+                    ],
+                    "mounted_references": [r.get("name") for r in (obj.get("mounted_references") or [])],
+                    "shelf_count": len(shelf),
+                    "invalid_bundles": invalid,
+                    "last_swap_error": swap_err,
+                    "bank_audit_reconciled": len((obj.get("bank_audit") or {}).get("reconciled") or []),
+                }
+            else:
+                ok = code == 200 and (name != "proxy_health_deep" or obj.get("status") == "ok")
+                summary = obj if name != "stats" else obj.get("telemetry")
             if not ok:
                 all_ok = False
-            checks.append({"check": name, "ok": ok, "http": code, "summary": obj if name != "stats" else obj.get("telemetry")})
+            checks.append({"check": name, "ok": ok, "http": code, "summary": summary})
         except Exception as exc:
             all_ok = False
             checks.append({"check": name, "ok": False, "detail": str(exc)})
@@ -440,7 +466,9 @@ def _cmd_cartridges(args: argparse.Namespace) -> int:
             body["slot"] = args.slot
         if args.scale is not None:
             body["scale"] = args.scale
-        code, obj = _api_request(args.url, "/fok/cartridges/mount", method="POST", payload=body, api_key=api_key)
+        code, obj = _api_request(
+            args.url, "/fok/cartridges/mount", method="POST", payload=body, api_key=api_key, timeout=60.0
+        )
     elif act == "unmount":
         code, obj = _api_request(args.url, "/fok/cartridges/unmount", method="POST", payload={"name": args.name}, api_key=api_key)
     elif act == "config":

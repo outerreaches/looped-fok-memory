@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -36,7 +37,23 @@ LOG = logging.getLogger("looped_fok.cartridges")
 
 FOKPKG_SCHEMA_VERSION = "2.0"
 VALID_KINDS = ("reference_only", "skill", "hybrid", "style")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
+        "are", "was", "were", "will", "would", "could", "should", "can", "may",
+        "might", "must", "not", "but", "you", "your", "our", "their", "his", "her",
+        "its", "they", "them", "she", "him", "who", "whom", "whose", "what", "which",
+        "when", "where", "why", "how", "all", "any", "both", "each", "few", "more",
+        "most", "other", "some", "such", "only", "own", "same", "than", "too", "very",
+        "just", "also", "into", "onto", "over", "under", "about", "above", "after",
+        "before", "between", "during", "through", "while", "because", "since", "until",
+        "unless", "though", "although", "here", "there", "then", "now", "please",
+        "help", "make", "write", "give", "tell", "show", "explain", "need", "want",
+        "like", "get", "set", "let", "use", "using", "used", "work", "working",
+        "code", "file", "project", "hey", "hello", "does", "did", "done", "out",
+    }
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -210,6 +227,7 @@ class CartridgeManager:
         manifest: BankManifest,
         cartridge_dir: str | Path | None = None,
         cache_dir: str | Path | None = None,
+        state_path: str | Path | None = None,
         backend: Any | None = None,
     ) -> None:
         self.manifest = manifest
@@ -223,9 +241,15 @@ class CartridgeManager:
                 else Path.home() / ".local/share/looped-fok/cartridge_cache"
             )
         )
+        self.state_path: Path | None = (
+            Path(state_path).expanduser()
+            if state_path is not None
+            else ((self.cartridge_dir / "cartridge_state.json") if self.cartridge_dir else None)
+        )
         self.backend = backend
         self._lock = threading.RLock()
         self._swap_lock = threading.Lock()
+        self._restoring_state = False
         self._catalog: dict[str, CartridgeRecord] = {}
         self._mounted_refs: dict[str, _MountedRefHandle] = {}
         self._slot_to_cartridge: dict[int, str] = {}
@@ -233,6 +257,8 @@ class CartridgeManager:
             sp.slot: float(sp.scale) for sp in manifest.slots.values()
         }
         self._pinned_skill: str | None = None  # None = auto, "off" = disabled, "<name>" = pinned
+        self._restored_enable_skills: bool | None = None
+        self._persisted_enable_skills: bool | None = None
         self._swap_in_progress: bool = False
         self._last_swap: dict[str, Any] | None = None
         self._last_swap_error: dict[str, Any] | None = None
@@ -246,6 +272,84 @@ class CartridgeManager:
         if self.cartridge_dir is not None:
             self.rescan()
             self.audit_bank_sync()
+            self._restore_state()
+
+    @property
+    def restored_enable_skills(self) -> bool | None:
+        return self._restored_enable_skills
+
+    def save_state(self, *, enable_skills: bool | None = None) -> None:
+        """Atomically persist runtime cartridge config (`cartridge_state.json`) across restarts."""
+        if self.state_path is None or self._restoring_state:
+            return
+        with self._lock:
+            if enable_skills is not None:
+                self._persisted_enable_skills = bool(enable_skills)
+            payload = {
+                "schema_version": "1",
+                "updated_at": round(time.time(), 3),
+                "enable_skills": self._persisted_enable_skills,
+                "pinned_skill": self._pinned_skill,
+                "slot_scales": {
+                    str(sp.slot): round(float(sp.scale), 4)
+                    for sp in sorted(self.manifest.slots.values(), key=lambda x: x.slot)
+                },
+                "mounted_references": sorted(
+                    h.name for h in self._mounted_refs.values() if h.kind == "reference_only"
+                ),
+            }
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_name(f".{self.state_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except Exception as exc:
+            LOG.warning("Failed to persist cartridge state to %s: %s", self.state_path, exc)
+
+    def _restore_state(self) -> None:
+        """Restore persisted `cartridge_state.json` after startup shelf scan & bank audit."""
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+        except Exception as exc:
+            LOG.warning("Ignoring corrupt cartridge state %s: %s", self.state_path, exc)
+            return
+
+        self._restoring_state = True
+        try:
+            if isinstance(raw.get("enable_skills"), bool):
+                self._restored_enable_skills = raw["enable_skills"]
+                self._persisted_enable_skills = raw["enable_skills"]
+
+            scales = raw.get("slot_scales")
+            if isinstance(scales, dict):
+                for sl_k, sc_v in scales.items():
+                    try:
+                        sl_key: int | str = int(sl_k) if str(sl_k).isdigit() else str(sl_k)
+                        self.set_slot_scale(sl_key, float(sc_v))
+                    except Exception:
+                        pass
+
+            pin = raw.get("pinned_skill")
+            if pin is not None:
+                try:
+                    self.set_pinned_skill(str(pin))
+                except KeyError:
+                    LOG.info("Skipping stale persisted pinned_skill=%r (not mounted in current bank)", pin)
+
+            refs = raw.get("mounted_references")
+            if isinstance(refs, list):
+                for rname in refs:
+                    if isinstance(rname, str) and rname.strip():
+                        try:
+                            self.mount_reference(rname)
+                        except Exception as exc:
+                            LOG.info("Skipping persisted reference cartridge %r on restore: %s", rname, exc)
+        finally:
+            self._restoring_state = False
 
     # ------------------------------------------------------------------
     # Discovery & Inspection
@@ -383,6 +487,9 @@ class CartridgeManager:
                 "slots": slot_report,
                 "reconciled": reconciled,
             }
+            if self._pinned_skill and self._pinned_skill != "off" and self.manifest.skill_by_name(self._pinned_skill) is None:
+                LOG.info("Clearing stale pinned_skill=%r after bank audit", self._pinned_skill)
+                self._pinned_skill = None
             if reconciled:
                 LOG.warning("Bank-to-manifest startup audit reconciled %d drifted slot(s): %s", len(reconciled), reconciled)
             return self._bank_audit
@@ -427,7 +534,9 @@ class CartridgeManager:
                 mounted_at=time.time(),
             )
             LOG.info("Hot-mounted cartridge reference DB: %s (scope=%s, cards=%d)", key, rec.scope, n_cards)
-            return {"status": "mounted", "name": key, "scope": rec.scope, "cards": n_cards}
+            res = {"status": "mounted", "name": key, "scope": rec.scope, "cards": n_cards}
+        self.save_state()
+        return res
 
     def unmount_reference(self, name: str) -> dict[str, Any]:
         """Immediately unmount a cartridge's reference DB."""
@@ -441,7 +550,8 @@ class CartridgeManager:
             except Exception:
                 pass
             LOG.info("Unmounted cartridge reference DB: %s", key)
-            return {"status": "unmounted", "name": key}
+        self.save_state()
+        return {"status": "unmounted", "name": key}
 
     def retrieve_reference_context(
         self,
@@ -483,14 +593,29 @@ class CartridgeManager:
                 continue
             if not mems:
                 continue
-            # Require at least one lexical term overlap so generic greetings ("hi") don't inject refs
+            # Require word-boundary non-stopword lexical overlap so casual chat never injects refs
             if not is_active_hybrid:
-                q_toks = {t.lower() for t in _TOKEN_RE.findall(q) if len(t) >= 3}
+                q_toks = {
+                    t.lower()
+                    for t in _TOKEN_RE.findall(q)
+                    if len(t) >= 3 and t.lower() not in _STOPWORDS
+                }
                 if not q_toks:
                     continue
-                top_blob = f"{mems[0].get('key', '')} {mems[0].get('value', '')}".lower()
-                overlap = sum(1 for t in q_toks if t in top_blob)
-                if overlap < 2:
+                top_key_toks = {
+                    t.lower()
+                    for t in _TOKEN_RE.findall(str(mems[0].get("key", "")))
+                    if len(t) >= 3 and t.lower() not in _STOPWORDS
+                }
+                top_blob = f"{mems[0].get('key', '')} {mems[0].get('value', '')} {' '.join(mems[0].get('tags') or [])}"
+                top_toks = {
+                    t.lower()
+                    for t in _TOKEN_RE.findall(top_blob)
+                    if len(t) >= 3 and t.lower() not in _STOPWORDS
+                }
+                overlap = q_toks & top_toks
+                key_specific_hit = any(len(t) >= 5 for t in (q_toks & top_key_toks))
+                if len(overlap) < 2 and not key_specific_hit:
                     continue
             lines = "\n".join(f"- [{m['key']}]: {m['value']}" for m in mems)
             blocks.append(f"[FOK_MEMORY: Cartridge {h.name} ({h.scope})]\n{lines}\n[/FOK_MEMORY]")
@@ -587,6 +712,9 @@ class CartridgeManager:
                     self._slot_scales[slot] = eff_scale
 
                     if prev_name and prev_name != key:
+                        if self._pinned_skill == prev_name:
+                            LOG.info("Clearing pinned_skill=%r because Slot %d was swapped to %r", prev_name, slot, key)
+                            self._pinned_skill = None
                         prev_rec = self._catalog.get(prev_name)
                         if prev_rec and prev_rec.kind == "hybrid" and prev_name in self._mounted_refs:
                             self.unmount_reference(prev_name)
@@ -605,6 +733,7 @@ class CartridgeManager:
                         "elapsed_ms": elapsed_ms,
                         "backend": backend_res,
                     }
+                self.save_state()
                 LOG.info("GPU hot-swap complete: %s -> Slot %d (scale=%.2f) in %.1f ms", key, slot, eff_scale, elapsed_ms)
                 return {
                     "status": "swapped",
@@ -657,7 +786,9 @@ class CartridgeManager:
             )
             self.manifest.slots[target_spec.name] = updated
             self._slot_scales[target_spec.slot] = clamped
-            return {"status": "ok", "name": updated.name, "slot": updated.slot, "scale": clamped}
+            res = {"status": "ok", "name": updated.name, "slot": updated.slot, "scale": clamped}
+        self.save_state()
+        return res
 
     def set_pinned_skill(self, pinned: str | None) -> str | None:
         with self._lock:
@@ -670,14 +801,16 @@ class CartridgeManager:
                 if self.manifest.skill_by_name(k) is None:
                     raise KeyError(f"Skill {k!r} is not currently loaded in any GPU slot")
                 self._pinned_skill = k
-            return self._pinned_skill
+            out = self._pinned_skill
+        self.save_state()
+        return out
 
     @property
     def pinned_skill(self) -> str | None:
         with self._lock:
             return self._pinned_skill
 
-    def snapshot(self, *, enable_skills: bool = False) -> dict[str, Any]:
+    def snapshot(self, *, enable_skills: bool = False, redact_paths: bool = False) -> dict[str, Any]:
         """Full live JSON state for `/fok/cartridges` and `/fok/dashboard/snapshot`."""
         with self._lock:
             caps = self.backend.capabilities() if self.backend is not None else None
@@ -687,6 +820,8 @@ class CartridgeManager:
             shelf = []
             for rec in sorted(self._catalog.values(), key=lambda r: (r.kind, r.name)):
                 d = rec.to_dict()
+                if redact_paths and d.get("path"):
+                    d["path"] = Path(d["path"]).name
                 d["ref_mounted"] = rec.name in self._mounted_refs
                 d["ref_cards"] = self._mounted_refs[rec.name].card_count if rec.name in self._mounted_refs else 0
                 d["gpu_slot"] = mounted_slots.get(rec.name)
@@ -710,8 +845,14 @@ class CartridgeManager:
                     }
                 )
 
+            bank_audit_out = self._bank_audit
+            if redact_paths and isinstance(self._bank_audit, dict):
+                bank_audit_out = dict(self._bank_audit)
+                if bank_audit_out.get("bank_path"):
+                    bank_audit_out["bank_path"] = Path(str(bank_audit_out["bank_path"])).name
+
             return {
-                "cartridge_dir": str(self.cartridge_dir) if self.cartridge_dir else None,
+                "cartridge_dir": ("" if redact_paths else (str(self.cartridge_dir) if self.cartridge_dir else None)),
                 "enable_skills": bool(enable_skills),
                 "pinned_skill": self._pinned_skill,
                 "supports_hot_swap": bool(getattr(caps, "supports_hot_swap", False)) if caps else False,
@@ -719,7 +860,7 @@ class CartridgeManager:
                 "swap_in_progress": self._swap_in_progress,
                 "last_swap": self._last_swap,
                 "last_swap_error": self._last_swap_error,
-                "bank_audit": self._bank_audit,
+                "bank_audit": bank_audit_out,
                 "active_slots": active_slots,
                 "mounted_references": [
                     {"name": h.name, "scope": h.scope, "kind": h.kind, "cards": h.card_count}
