@@ -439,6 +439,10 @@ class CartridgeManager:
                 rn = float(np.linalg.norm(row_v))
                 if rn <= 1e-9:
                     slot_report[str(slot)] = {"matched": None, "cos": 0.0, "status": "empty"}
+                    for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == slot]:
+                        if k_old != "memory":
+                            self.manifest.slots.pop(k_old, None)
+                    self._slot_to_cartridge.pop(slot, None)
                     continue
                 row_u = row_v / rn
                 best_name: str | None = None
