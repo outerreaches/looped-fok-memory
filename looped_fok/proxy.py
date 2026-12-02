@@ -1796,7 +1796,10 @@ def make_handler(state: FOKProxyState):
                     if tr_channels:
                         tr_hits: dict[int, float] = {}
                         for sp_ch in tr_channels:
-                            tr_hits.update(state.backend.probe_bus(base_payload, channel=sp_ch.channel))
+                            try:
+                                tr_hits.update(state.backend.probe_bus(base_payload, channel=sp_ch.channel))
+                            except Exception as exc:
+                                LOG.debug("tool_return probe_bus ch=%d skipped: %s", sp_ch.channel, exc)
                         tr_res = state.probe_bus.dispatch_hits(
                             "tool_return",
                             tr_hits,

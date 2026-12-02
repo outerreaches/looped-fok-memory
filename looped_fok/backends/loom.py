@@ -774,7 +774,19 @@ class LoomBackend(FOKBackend):
         req["fok_ctrl"] = pack_bus_sweep_ctrl() if channel is None else pack_bus_target_ctrl(channel)
         if fok_prefill is not None:
             req["fok_prefill"] = fok_prefill
-        stream = self._post_stream_managed(req, use_session=True, use_pending_ckpt=True)
+        stream = None
+        for attempt in range(3):
+            try:
+                stream = self._post_stream_managed(req, use_session=True, use_pending_ckpt=True)
+                break
+            except UpstreamHTTPError as exc:
+                if exc.status == 409 and attempt < 2:
+                    time.sleep(0.15 * (attempt + 1))
+                    continue
+                LOG.debug("Loom probe_bus skipped after HTTP %s: %s", exc.status, exc)
+                return {}
+        if stream is None:
+            return {}
         hits: dict[int, float] = {}
         try:
             for raw_line in stream:
