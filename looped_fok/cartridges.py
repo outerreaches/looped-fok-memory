@@ -51,7 +51,18 @@ _STOPWORDS = frozenset(
         "unless", "though", "although", "here", "there", "then", "now", "please",
         "help", "make", "write", "give", "tell", "show", "explain", "need", "want",
         "like", "get", "set", "let", "use", "using", "used", "work", "working",
-        "code", "file", "project", "hey", "hello", "does", "did", "done", "out",
+        "code", "file", "files", "project", "hey", "hello", "does", "did", "done", "out",
+        # Generic conversational & agent-workflow words (prevent incidental card-body matches)
+        "chat", "draft", "drafts", "old", "new", "one", "two", "delete", "remove",
+        "create", "update", "add", "check", "find", "look", "read", "run", "list",
+        "print", "save", "load", "open", "close", "start", "stop", "send", "reply",
+        "turn", "step", "text", "line", "lines", "note", "notes", "post", "thread",
+        "message", "messages", "session", "user", "model", "test", "tests", "data",
+        "value", "name", "type", "time", "build", "fix", "change", "changes", "clean",
+        "clear", "good", "best", "first", "last", "next", "back", "still", "well",
+        "even", "much", "many", "yes", "okay", "sure", "thanks", "thank", "try",
+        "see", "put", "keep", "move", "copy", "edit", "view", "info", "item", "items",
+        "ref", "skill", "domain",
     }
 )
 
@@ -597,7 +608,8 @@ class CartridgeManager:
                 continue
             if not mems:
                 continue
-            # Require word-boundary non-stopword lexical overlap so casual chat never injects refs
+            # Require word-boundary non-stopword match against declared key/tags/domain anchor
+            # so incidental conversational words ("draft", "chat") in card bodies never trigger refs.
             if not is_active_hybrid:
                 q_toks = {
                     t.lower()
@@ -611,14 +623,23 @@ class CartridgeManager:
                     for t in _TOKEN_RE.findall(str(mems[0].get("key", "")))
                     if len(t) >= 3 and t.lower() not in _STOPWORDS
                 }
+                anchor_blob = f"{mems[0].get('key', '')} {' '.join(mems[0].get('tags') or [])} {h.name} {h.scope}"
+                top_anchor_toks = {
+                    t.lower()
+                    for t in _TOKEN_RE.findall(anchor_blob)
+                    if len(t) >= 3 and t.lower() not in _STOPWORDS
+                }
                 top_blob = f"{mems[0].get('key', '')} {mems[0].get('value', '')} {' '.join(mems[0].get('tags') or [])}"
                 top_toks = {
                     t.lower()
                     for t in _TOKEN_RE.findall(top_blob)
                     if len(t) >= 3 and t.lower() not in _STOPWORDS
                 }
+                anchor_hits = q_toks & top_anchor_toks
+                if not anchor_hits:
+                    continue
                 overlap = q_toks & top_toks
-                key_specific_hit = any(len(t) >= 5 for t in (q_toks & top_key_toks))
+                key_specific_hit = any(len(t) >= 6 for t in (q_toks & top_key_toks))
                 if len(overlap) < 2 and not key_specific_hit:
                     continue
             lines = "\n".join(f"- [{m['key']}]: {m['value']}" for m in mems)

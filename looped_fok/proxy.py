@@ -1739,33 +1739,27 @@ def make_handler(state: FOKProxyState):
                 len(base_payload.get("tools") or []), user_text[:60],
             )
 
-            def _with_cartridge_refs(payload_in: dict[str, Any], block: str) -> dict[str, Any]:
-                if not block:
-                    return payload_in
-                out_p = dict(payload_in)
-                msgs_copy = [dict(m) for m in (payload_in.get("messages") or [])]
-                if msgs_copy and msgs_copy[0].get("role") == "system":
-                    old_c = msgs_copy[0].get("content") or ""
-                    if isinstance(old_c, str):
-                        msgs_copy[0]["content"] = (old_c + "\n\n" + block).strip()
-                    else:
-                        msgs_copy.insert(0, {"role": "system", "content": block})
-                else:
-                    msgs_copy.insert(0, {"role": "system", "content": block})
-                out_p["messages"] = msgs_copy
-                return out_p
+            # KV-cache-safe reference injection: inject `[FOK_MEMORY: Cartridge ...]` via `fok_prefill`
+            # at the tail of the prompt rather than mutating `messages[0]`, preserving 99%+ KV+GDN cache reuse.
+            ref_prefill = (
+                f"<|message_model|><|content_thinking|>\n"
+                f"{ref_block}\n"
+                f"Use the grounded reference cards above where directly relevant, think carefully, and answer the user directly.\n"
+                if ref_block
+                else None
+            )
 
             # Quadrant (0, 0): Hybrid / Skill Dispatch, Reference-Only Cartridge, OR Zero-Copy Silent Passthrough
             if not did_read and not did_write:
                 if chosen_skill is not None and (bool(ref_block) or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
                     probe.close()
                     t_rep = time.perf_counter()
-                    replay_payload = _with_cartridge_refs(base_payload, ref_block)
                     try:
                         with state.backend.open_adapter_replay(
-                            replay_payload,
+                            base_payload,
                             slot=chosen_skill.slot,
                             scale=chosen_skill.scale,
+                            fok_prefill=ref_prefill,
                         ) as resp_sk:
                             LOG.info(
                                 "FOK Skill/Hybrid Dispatch (%s): skill=%s slot=%d scale=%.2f refs=%s (probe=%.1f ms, open=%.1f ms, q=%r)",
@@ -1787,11 +1781,15 @@ def make_handler(state: FOKProxyState):
 
                 if ref_block and chosen_skill is None:
                     probe.close()
-                    ref_payload = _with_cartridge_refs(base_payload, ref_block)
                     try:
-                        with state.backend.open_passthrough(ref_payload) as resp_ref:
+                        with state.backend.open_adapter_replay(
+                            base_payload,
+                            slot=state.memory_slot_id,
+                            scale=0.0,
+                            fok_prefill=ref_prefill,
+                        ) as resp_ref:
                             LOG.info(
-                                "FOK Ref-Only Cartridge Dispatch: refs=%s (probe=%.1f ms, q=%r)",
+                                "FOK Ref-Only Cartridge Dispatch (KV-safe fok_prefill): refs=%s (probe=%.1f ms, q=%r)",
                                 [(m["cartridge"], m["count"]) for m in ref_meta],
                                 sig_ms, user_text[:60],
                             )
@@ -1845,12 +1843,15 @@ def make_handler(state: FOKProxyState):
                     "Do not claim you lack persistent memory and do not manually write memory files unless asked; acknowledge concisely and continue helping the user.\n"
                 )
 
+            if ref_block:
+                fok_prefill += f"{ref_block}\n"
+
             if did_write:
                 state.begin_pending_write()
 
             inline_buf = ""
             write_dispatched = False
-            replay_base = _with_cartridge_refs(base_payload, ref_block)
+            replay_base = base_payload
             try:
                 if chosen_skill is not None:
                     # Compose Read/Write-FOK memories (`fok_prefill`) WITH the active pinned/header Skill Cartridge!

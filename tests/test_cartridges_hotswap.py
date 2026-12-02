@@ -256,7 +256,7 @@ class TestHotSwapCartridges(unittest.TestCase):
                 self.assertEqual(names, {"cartridge-forge", "rf-microwave"})
                 self.assertTrue(snap["supports_hot_swap"])
 
-                # 2. Hot-mount Reference-Only cartridge (<2ms) -> injects [FOK_MEMORY] on matching query!
+                # 2. Hot-mount Reference-Only cartridge (<2ms) -> injects [FOK_MEMORY] via KV-safe fok_prefill!
                 code, res = _http_json(f"{base_url}/fok/cartridges/mount", "POST", {"name": "cartridge-forge"})
                 self.assertEqual(code, 200)
                 self.assertEqual(res["result"]["cards"], 1)
@@ -265,10 +265,13 @@ class TestHotSwapCartridges(unittest.TestCase):
                     {"model": "inkling-fok-memory", "messages": [{"role": "user", "content": "Explain fok_ctrl slot packing bit offsets"}]},
                 )
                 self.assertEqual(code, 200)
-                self.assertIsNotNone(backend.last_passthrough_payload)
-                sys_text = backend.last_passthrough_payload["messages"][0]["content"]
-                self.assertIn("magic 0x7", sys_text)
-                self.assertIn("cartridge-forge", sys_text)
+                self.assertEqual(backend.last_replay_scale, 0.0)
+                self.assertIsNotNone(backend.last_replay_prefill)
+                self.assertIn("magic 0x7", backend.last_replay_prefill)
+                self.assertIn("cartridge-forge", backend.last_replay_prefill)
+                # Ensure messages[0] was NOT mutated (KV prefix cache preserved!)
+                self.assertEqual(len(backend.last_replay_payload["messages"]), 1)
+                self.assertEqual(backend.last_replay_payload["messages"][0]["role"], "user")
 
                 # 3. Live GPU hot-swap Hybrid cartridge into Slot 1 -> auto-mounts its ref DB + updates manifest!
                 code, sw = _http_json(
@@ -295,7 +298,8 @@ class TestHotSwapCartridges(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertEqual(backend.last_replay_slot, 1)
                 self.assertAlmostEqual(backend.last_replay_scale, 0.75, places=6)
-                self.assertIn("70.71 ohm", backend.last_replay_payload["messages"][0]["content"])
+                self.assertIsNotNone(backend.last_replay_prefill)
+                self.assertIn("70.71 ohm", backend.last_replay_prefill)
 
                 # 5. Unmount reference-only cartridge cleanly
                 code, unm = _http_json(f"{base_url}/fok/cartridges/unmount", "POST", {"name": "cartridge-forge"})
@@ -569,7 +573,12 @@ class TestHotSwapCartridges(unittest.TestCase):
                         "fokpkg_v2_bundle_format",
                         "Pack adapter.gguf and memories.db into a SHA-256 verified fokpkg archive for hot swapping.",
                         ["fokpkg", "bundle", "sha256"],
-                    )
+                    ),
+                    (
+                        "fok_loom_deploy_and_trap",
+                        "Deploy JSON uses preset: chat and draft_depth: 3 with trap cleanup EXIT.",
+                        ["loom", "deploy", "systemd", "trap"],
+                    ),
                 ],
             )
             build_fokpkg_v2(
@@ -588,7 +597,12 @@ class TestHotSwapCartridges(unittest.TestCase):
                 self.assertEqual(blk_casual, "")
                 self.assertEqual(meta_casual, [])
 
-                # Real domain query triggers cleanly via key-specific token or >=2 content hits
+                # Real production regression: conversational "draft" + "chat" MUST NOT trigger fok_loom_deploy_and_trap!
+                blk_draft, meta_draft = mgr.retrieve_reference_context("Let's delete the old draft, and give me the new one in chat")
+                self.assertEqual(blk_draft, "")
+                self.assertEqual(meta_draft, [])
+
+                # Real domain query triggers cleanly via key/tag anchor + content hits
                 blk_hit, meta_hit = mgr.retrieve_reference_context("How do I build a fokpkg bundle?")
                 self.assertIn("fokpkg_v2_bundle_format", blk_hit)
                 self.assertEqual(len(meta_hit), 1)
@@ -708,10 +722,19 @@ class TestHotSwapCartridges(unittest.TestCase):
     def test_dashboard_ops_lock_gates_cartridge_mutations(self) -> None:
         """Dashboard HTML gates Cartridge Bay mutations behind OPS UNLOCKED."""
         from looped_fok.dashboard import render_dashboard_html
+        from looped_fok.proxy import derive_workspace_scope
 
         html = render_dashboard_html(require_auth=False)
         self.assertIn("function requireOpsUnlocked()", html)
         self.assertGreaterEqual(html.count("if (!requireOpsUnlocked()) return;"), 4)
+        self.assertEqual(
+            derive_workspace_scope([{"role": "system", "content": 'modify files under the session workspace: "/home/alex/Obsidian/beelink-knowledge/Projects/Looped FOK Memory".'}]),
+            "repo:looped-fok-memory",
+        )
+        self.assertEqual(
+            derive_workspace_scope([{"role": "system", "content": "Your working directory is /home/alex/Workspace/moonshine."}]),
+            "repo:moonshine",
+        )
 
     def test_tool_loop_skill_carryover_and_pinned_skill(self) -> None:
         """Active skill on Turn 1 (or pinned/header skill) MUST carry into subsequent last_role=tool turns."""
