@@ -368,6 +368,36 @@ class TestProbeBusAndLayering(unittest.TestCase):
         self.assertEqual(_infer_initial_parser_mode(f"{TOK_THINK}done{TOK_END_MSG}{TOK_TEXT}"), "text")
         self.assertEqual(_infer_initial_parser_mode(f"{TOK_THINK}done{TOK_END_MSG}"), "header")
 
+    def test_fokpkg_v2_optional_tok_gate_roundtrip(self) -> None:
+        import io
+        import zipfile
+        import numpy as np
+        from looped_fok.cartridges import build_fokpkg_v2, load_tok_gate_from_bytes, verify_fokpkg_v2
+
+        buf = io.BytesIO()
+        w_in = np.linspace(-0.1, 0.1, 2304, dtype=np.float32)
+        np.savez(buf, w=w_in, b=np.array([-1.25], dtype=np.float32))
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            dummy_ad = tdp / "ad.gguf"
+            dummy_ad.write_bytes(b"GGUFdummy")
+            pkg = tdp / "gated.fokpkg"
+            manifest = build_fokpkg_v2(
+                pkg,
+                name="rust",
+                scope="skill:rust",
+                kind="skill",
+                adapter_gguf=dummy_ad,
+                tok_gate_npz=buf.getvalue(),
+            )
+            self.assertIn("tok_gate.npz", manifest["files"])
+            ok, msg, _ = verify_fokpkg_v2(pkg)
+            self.assertTrue(ok, msg)
+            with zipfile.ZipFile(pkg, "r") as zf:
+                w_out, b_out = load_tok_gate_from_bytes(zf.read("tok_gate.npz"))
+            self.assertTrue(np.allclose(w_in, w_out))
+            self.assertAlmostEqual(b_out, -1.25, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

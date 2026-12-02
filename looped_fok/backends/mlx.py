@@ -102,6 +102,8 @@ class FOKSidecarTensors:
     ad_wd: Any | None       # (S, 2304, H) f32 (or None)
     skill_probe_w: Any | None  # (K, 4608) f32 (or None)
     skill_probe_b: Any | None  # (K,) f32 (or None)
+    ad_g_w: Any | None = None  # (S, 2304) f32 optional per-token gate weights
+    ad_g_b: Any | None = None  # (S,) f32 optional per-token gate biases
     num_slots: int = 0
     adapter_hidden: int = 0
 
@@ -115,7 +117,7 @@ class FOKSidecarTensors:
     ) -> "FOKSidecarTensors":
         mx = _require_mlx()[0]
         bt = _load_gguf_tensors(bank_path)
-        ad_wg = ad_wu = ad_wd = sp_w = sp_b = None
+        ad_wg = ad_wu = ad_wd = sp_w = sp_b = ad_g_w = ad_g_b = None
         num_slots = 0
         ad_h = 0
 
@@ -137,6 +139,9 @@ class FOKSidecarTensors:
             if "fok.skill_probe_w" in at and "fok.skill_probe_b" in at:
                 sp_w = mx.array(at["fok.skill_probe_w"], dtype=mx.float32)
                 sp_b = mx.array(at["fok.skill_probe_b"], dtype=mx.float32)
+            if "fok.ad_g_w" in at and "fok.ad_g_b" in at:
+                ad_g_w = mx.array(at["fok.ad_g_w"], dtype=mx.float32)
+                ad_g_b = mx.array(at["fok.ad_g_b"], dtype=mx.float32)
 
         obj = cls(
             probe_w=mx.array(bt["fok.probe_w"], dtype=mx.float32),
@@ -153,12 +158,14 @@ class FOKSidecarTensors:
             ad_wd=ad_wd,
             skill_probe_w=sp_w,
             skill_probe_b=sp_b,
+            ad_g_w=ad_g_w,
+            ad_g_b=ad_g_b,
             num_slots=num_slots,
             adapter_hidden=ad_h,
         )
         # Materialize sidecar tensors onto unified GPU memory immediately
         arrs = [obj.probe_w, obj.probe_b, obj.vecs, obj.r_w1, obj.r_b1, obj.r_w2, obj.r_b2, obj.r_lw, obj.r_lb]
-        for a in (obj.ad_wg, obj.ad_wu, obj.ad_wd, obj.skill_probe_w, obj.skill_probe_b):
+        for a in (obj.ad_wg, obj.ad_wu, obj.ad_wd, obj.skill_probe_w, obj.skill_probe_b, obj.ad_g_w, obj.ad_g_b):
             if a is not None:
                 arrs.append(a)
         mx.eval(*arrs)
@@ -585,6 +592,8 @@ class MLXBackend(FOKBackend):
         probe_w: Any | None = None,
         probe_b: float | None = None,
         scale: float = 1.0,
+        tok_gate_w: Any | None = None,
+        tok_gate_b: float | None = None,
     ) -> dict[str, Any]:
         """Hot-swap a Post-Coda SwiGLU cartridge & Pass-0 probe directly in unified Metal GPU RAM (<15ms)."""
         mx = _require_mlx()[0]
@@ -659,7 +668,33 @@ class MLXBackend(FOKBackend):
 
             sc.skill_probe_w = mx.array(pw_all, dtype=mx.float32)
             sc.skill_probe_b = mx.array(pb_all, dtype=mx.float32)
-            mx.eval(sc.ad_wg, sc.ad_wu, sc.ad_wd, sc.skill_probe_w, sc.skill_probe_b)
+
+            # Update optional per-token logistic gate (default w=0, b=+10.0 -> g~=1.0 for legacy cartridges)
+            if sc.ad_g_w is not None or (tok_gate_w is not None and tok_gate_b is not None):
+                if sc.ad_g_w is None or sc.ad_g_b is None:
+                    tg_w_all = np.zeros((new_slots, 2304), dtype=np.float32)
+                    tg_b_all = np.full((new_slots,), 10.0, dtype=np.float32)
+                else:
+                    old_tgw = np.array(sc.ad_g_w, dtype=np.float32)
+                    old_tgb = np.array(sc.ad_g_b, dtype=np.float32)
+                    if new_slots > old_tgw.shape[0]:
+                        tg_w_all = np.zeros((new_slots, 2304), dtype=np.float32)
+                        tg_b_all = np.full((new_slots,), 10.0, dtype=np.float32)
+                        tg_w_all[: old_tgw.shape[0]] = old_tgw
+                        tg_b_all[: old_tgb.shape[0]] = old_tgb
+                    else:
+                        tg_w_all, tg_b_all = old_tgw, old_tgb
+                if tok_gate_w is not None and tok_gate_b is not None:
+                    tg_w_all[slot] = np.asarray(tok_gate_w, dtype=np.float32).reshape(2304)
+                    tg_b_all[slot] = float(tok_gate_b)
+                else:
+                    tg_w_all[slot] = 0.0
+                    tg_b_all[slot] = 10.0
+                sc.ad_g_w = mx.array(tg_w_all, dtype=mx.float32)
+                sc.ad_g_b = mx.array(tg_b_all, dtype=mx.float32)
+                mx.eval(sc.ad_wg, sc.ad_wu, sc.ad_wd, sc.skill_probe_w, sc.skill_probe_b, sc.ad_g_w, sc.ad_g_b)
+            else:
+                mx.eval(sc.ad_wg, sc.ad_wu, sc.ad_wd, sc.skill_probe_w, sc.skill_probe_b)
 
         return {
             "mode": "mlx_in_memory",
@@ -692,10 +727,16 @@ class MLXBackend(FOKBackend):
         x = hidden_last.astype(mx.float32)  # (B, 1, 2304)
         total_delta = None
         for slot, scale in valid:
+            eff_scale: Any = float(scale)
+            if self.sidecars.ad_g_w is not None and self.sidecars.ad_g_b is not None and slot < int(self.sidecars.ad_g_w.shape[0]):
+                gw = self.sidecars.ad_g_w[slot]
+                gb = self.sidecars.ad_g_b[slot]
+                g_tok = mx.sigmoid(mx.sum(x * gw, axis=-1, keepdims=True) + gb)
+                eff_scale = eff_scale * g_tok
             wg = self.sidecars.ad_wg[slot]
             wu = self.sidecars.ad_wu[slot]
             wd = self.sidecars.ad_wd[slot]
-            d = float(scale) * ((nn.silu(x @ wg.T) * (x @ wu.T)) @ wd.T)
+            d = eff_scale * ((nn.silu(x @ wg.T) * (x @ wu.T)) @ wd.T)
             total_delta = d if total_delta is None else (total_delta + d)
         if norm_cap_ratio > 0.0 and total_delta is not None:
             dh_norm = mx.sqrt(mx.sum(total_delta * total_delta, axis=-1, keepdims=True) + 1e-8)

@@ -85,6 +85,7 @@ def build_fokpkg_v2(
     adapter_gguf: str | Path | None = None,
     router_probe_npz: str | Path | None = None,
     ref_gate_npz: str | Path | bytes | None = None,
+    tok_gate_npz: str | Path | bytes | None = None,
     auto_ref_gate: bool = True,
     gate: dict[str, Any] | None = None,
     extra_meta: dict[str, Any] | None = None,
@@ -100,6 +101,9 @@ def build_fokpkg_v2(
         entries.append(("adapter.gguf", Path(adapter_gguf).expanduser().read_bytes()))
     if router_probe_npz is not None:
         entries.append(("router_probe.npz", Path(router_probe_npz).expanduser().read_bytes()))
+    if tok_gate_npz is not None:
+        raw_tg = tok_gate_npz if isinstance(tok_gate_npz, (bytes, bytearray)) else Path(tok_gate_npz).expanduser().read_bytes()
+        entries.append(("tok_gate.npz", bytes(raw_tg)))
     if ref_gate_npz is not None:
         raw_gate = ref_gate_npz if isinstance(ref_gate_npz, (bytes, bytearray)) else Path(ref_gate_npz).expanduser().read_bytes()
         entries.append(("ref_gate.npz", bytes(raw_gate)))
@@ -208,6 +212,15 @@ def load_probe_from_bytes(raw_npz: bytes) -> tuple[np.ndarray, float]:
     return w, b
 
 
+def load_tok_gate_from_bytes(raw_npz: bytes) -> tuple[np.ndarray, float]:
+    """Read an optional Post-Coda per-token logistic gate `(w [2304], b scalar)` from `.npz` bytes."""
+    with np.load(io.BytesIO(raw_npz)) as z:
+        w = np.asarray(z["w"], dtype=np.float32).reshape(2304)
+        b_arr = np.asarray(z["b"], dtype=np.float32).reshape(-1)
+        b = float(b_arr[0])
+    return w, b
+
+
 @dataclass
 class CartridgeRecord:
     """Catalog entry for a discovered `.fokpkg` v2 bundle on disk."""
@@ -223,6 +236,7 @@ class CartridgeRecord:
     has_adapter: bool = False
     has_probe: bool = False
     has_ref_gate: bool = False
+    has_tok_gate: bool = False
     bundle_sha256: str = ""
     size_bytes: int = 0
     gate: dict[str, Any] = field(default_factory=dict)
@@ -413,6 +427,7 @@ class CartridgeManager:
                             has_adapter="adapter.gguf" in files,
                             has_probe="router_probe.npz" in files,
                             has_ref_gate="ref_gate.npz" in files,
+                            has_tok_gate="tok_gate.npz" in files,
                             bundle_sha256=_sha256_bytes(p.read_bytes()),
                             size_bytes=size,
                             gate=dict(man.get("gate") or {}),
@@ -764,17 +779,24 @@ class CartridgeManager:
                     else:
                         pw = np.zeros((4608,), dtype=np.float32)
                         pb = -10.0
+                    if rec.has_tok_gate and "tok_gate.npz" in zf.namelist():
+                        tg_w, tg_b = load_tok_gate_from_bytes(zf.read("tok_gate.npz"))
+                    else:
+                        tg_w, tg_b = None, None
 
-                backend_res = self.backend.hot_swap_slot(
-                    slot,
-                    name=key,
-                    wg=wg,
-                    wu=wu,
-                    wd=wd,
-                    probe_w=pw,
-                    probe_b=pb,
-                    scale=eff_scale,
-                )
+                swap_kw: dict[str, Any] = {
+                    "name": key,
+                    "wg": wg,
+                    "wu": wu,
+                    "wd": wd,
+                    "probe_w": pw,
+                    "probe_b": pb,
+                    "scale": eff_scale,
+                }
+                if tg_w is not None and tg_b is not None:
+                    swap_kw["tok_gate_w"] = tg_w
+                    swap_kw["tok_gate_b"] = tg_b
+                backend_res = self.backend.hot_swap_slot(slot, **swap_kw)
 
                 # Update live manifest & hybrid reference mounts atomically
                 with self._lock:

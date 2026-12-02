@@ -957,6 +957,8 @@ class LoomBackend(FOKBackend):
         probe_w: Any | None = None,
         probe_b: float | None = None,
         scale: float = 1.0,
+        tok_gate_w: Any | None = None,
+        tok_gate_b: float | None = None,
     ) -> dict[str, Any]:
         """Transactional live GPU hot-swap of Slot `slot` (1..3) on Loom 0.3.0 (~2.8s).
 
@@ -996,8 +998,11 @@ class LoomBackend(FOKBackend):
             sp_w = tmap.get("fok.skill_probe_w", np.zeros((default_n_probes, 4608), dtype=np.float32))
             sp_b = tmap.get("fok.skill_probe_b", np.full((default_n_probes,), -10.0, dtype=np.float32))
             n_probes = int(sp_w.shape[0])
+            has_tok_gates = ("fok.ad_g_w" in tmap and "fok.ad_g_b" in tmap) or (tok_gate_w is not None and tok_gate_b is not None)
+            tg_w = tmap.get("fok.ad_g_w", np.zeros((n_slots, 2304), dtype=np.float32))
+            tg_b = tmap.get("fok.ad_g_b", np.full((n_slots,), 10.0, dtype=np.float32))
 
-            # Patch target slot weights & Pass-0 probe into temp bank (live disk bank untouched!)
+            # Patch target slot weights, Pass-0 probe, & optional per-token gate into temp bank (live disk bank untouched!)
             bank_wg[slot] = np.asarray(wg, dtype=np.float32)
             bank_wu[slot] = np.asarray(wu, dtype=np.float32)
             bank_wd[slot] = np.asarray(wd, dtype=np.float32)
@@ -1008,6 +1013,13 @@ class LoomBackend(FOKBackend):
                 else:
                     sp_w[slot - 1] = 0.0
                     sp_b[slot - 1] = -10.0
+            if has_tok_gates and slot < int(tg_w.shape[0]):
+                if tok_gate_w is not None and tok_gate_b is not None:
+                    tg_w[slot] = np.asarray(tok_gate_w, dtype=np.float32).reshape(2304)
+                    tg_b[slot] = float(tok_gate_b)
+                else:
+                    tg_w[slot] = 0.0
+                    tg_b[slot] = 10.0
 
             tmp_bank = pkg_dir / f".fok_coda_adapter.swap.{os.getpid()}.tmp"
             pre_swap_bak = pkg_dir / f".fok_coda_adapter.pre_swap.{os.getpid()}.bak"
@@ -1022,6 +1034,9 @@ class LoomBackend(FOKBackend):
             writer.add_tensor("fok.ad_wd", np.ascontiguousarray(bank_wd, dtype=np.float32))
             writer.add_tensor("fok.skill_probe_w", np.ascontiguousarray(sp_w, dtype=np.float32))
             writer.add_tensor("fok.skill_probe_b", np.ascontiguousarray(sp_b, dtype=np.float32))
+            if has_tok_gates:
+                writer.add_tensor("fok.ad_g_w", np.ascontiguousarray(tg_w, dtype=np.float32))
+                writer.add_tensor("fok.ad_g_b", np.ascontiguousarray(tg_b, dtype=np.float32))
             writer.write_header_to_file()
             writer.write_kv_data_to_file()
             writer.write_tensors_to_file()

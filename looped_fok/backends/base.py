@@ -184,6 +184,8 @@ class FOKBackend(ABC):
         probe_w: Any | None = None,
         probe_b: float | None = None,
         scale: float = 1.0,
+        tok_gate_w: Any | None = None,
+        tok_gate_b: float | None = None,
     ) -> dict[str, Any]:
         """Optional: hot-swap Post-Coda SwiGLU weights & Pass-0 probe into GPU `slot` (>= 1) at runtime."""
         raise NotImplementedError(f"{type(self).__name__} does not implement live GPU slot hot-swap.")
