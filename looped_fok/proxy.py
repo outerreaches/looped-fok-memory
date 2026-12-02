@@ -54,6 +54,7 @@ from .backends.loom import inspect_skill_token as _inspect_skill_token_manifest
 from .cartridges import CartridgeManager
 from .client import EXTRACTOR_SYS
 from .manifest import BankManifest, SkillSlotSpec, load_config_file
+from .probe_bus import ProbeBusRegistry, SessionCapabilityManager, parse_layered_skill_header
 from .sqlite_store import SQLiteMemoryStore
 from .store import CATEGORY_LIST, GeneralMemoryStore, MemoryItem, ScopePolicyFilter
 
@@ -557,6 +558,8 @@ class FOKProxyState:
         self._last_msg_sigs: list[tuple[str, str, int]] = []
         self._sticky_skill_lock = threading.Lock()
         self._sticky_turn_skills: dict[str, tuple[str, str]] = {}
+        self.probe_bus = ProbeBusRegistry()
+        self.session_caps = SessionCapabilityManager()
         self.telemetry = ProxyTelemetry()
 
         if backend is not None:
@@ -1086,6 +1089,26 @@ def make_handler(state: FOKProxyState):
                 self._send_json(200, state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths))
                 return
 
+            if parsed.path == "/fok/session/cartridges":
+                qs = parse_qs(parsed.query)
+                sid = qs.get("session", [None])[0] or self.headers.get("X-FOK-Session")
+                if sid:
+                    st = state.session_caps.get(sid)
+                    self._send_json(200, {"session": sid, "override": st.to_dict() if st else None, "mode": "explicit" if st else "autopilot"})
+                else:
+                    self._send_json(200, {"sessions": state.session_caps.snapshot()})
+                return
+
+            if parsed.path == "/fok/bus":
+                caps = state.backend.capabilities()
+                self._send_json(200, {
+                    "supports_probe_bus": bool(caps.extra.get("supports_probe_bus", False)),
+                    "num_probe_channels": int(caps.extra.get("num_probe_channels", 0)),
+                    "supports_layering": bool(caps.extra.get("supports_layering", False)),
+                    **state.probe_bus.snapshot(),
+                })
+                return
+
             if parsed.path == "/fok/dashboard/snapshot":
                 now = time.time()
                 if state._health_cache is None or (now - state._health_cache[0]) > 2.5:
@@ -1530,6 +1553,57 @@ def make_handler(state: FOKProxyState):
                 res = state.cartridges.unmount_reference(name)
                 self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths)})
                 return
+            if parsed.path == "/fok/session/cartridges":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                action = str(body.get("action") or "").strip().lower()
+                sid = str(body.get("session_id") or self.headers.get("X-FOK-Session") or "default").strip() or "default"
+                if action == "release":
+                    released = state.session_caps.release(sid)
+                    self._send_json(200, {"session": sid, "released": released, "mode": "autopilot"})
+                    return
+                if action in ("pin", "layer"):
+                    name_a = str(body.get("name") or "").strip().lower()
+                    sp_a = state.manifest.skill_by_name(name_a) if name_a else None
+                    if sp_a is None:
+                        self._send_json(400, {"error": f"Unknown active GPU cartridge: {name_a!r}. Available: {state.manifest.skill_names()}"})
+                        return
+                    name_b = str(body.get("layer_with") or "").strip().lower() or None
+                    if name_b is not None:
+                        sp_b = state.manifest.skill_by_name(name_b)
+                        if sp_b is None:
+                            self._send_json(400, {"error": f"Unknown layered GPU cartridge: {name_b!r}. Available: {state.manifest.skill_names()}"})
+                            return
+                    st = state.session_caps.set_pin(
+                        sid,
+                        skill_a=sp_a.name,
+                        scale_a=float(body["scale"]) if body.get("scale") is not None else None,
+                        skill_b=name_b,
+                        scale_b=float(body["layer_scale"]) if body.get("layer_scale") is not None else None,
+                        mem_scale=float(body.get("mem_scale", 0.0)),
+                        inline_code_switch=bool(body.get("inline_code_switch", False)),
+                        ttl_s=float(body["ttl_seconds"]) if body.get("ttl_seconds") is not None else None,
+                    )
+                    self._send_json(200, {"session": sid, "override": st.to_dict(), "mode": "explicit"})
+                    return
+                self._send_json(400, {"error": f"Unsupported action {action!r}; expected pin, layer, or release"})
+                return
+            if parsed.path == "/fok/bus":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                target = body.get("channel") if body.get("channel") is not None else body.get("name")
+                if target is None or "enabled" not in body:
+                    self._send_json(400, {"error": "Provide 'channel' (or 'name') and 'enabled' bool"})
+                    return
+                try:
+                    spec = state.probe_bus.set_enabled(target, bool(body["enabled"]))
+                except KeyError as e:
+                    self._send_json(404, {"error": str(e)})
+                    return
+                self._send_json(200, {"channel": spec.to_dict(), "bus": state.probe_bus.snapshot()})
+                return
             if parsed.path != "/v1/chat/completions":
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -1562,11 +1636,41 @@ def make_handler(state: FOKProxyState):
             user_text = extract_effective_user_text(norm_msgs) if is_user_turn else ""
 
             scope_str = str(write_meta.get("scope", "default"))
+            session_hdr = (self.headers.get("X-FOK-Session") or "").strip()
+            session_override = state.session_caps.get(session_hdr) if session_hdr else None
             raw_skill_hdr = (self.headers.get("X-Fok-Skill") or "").strip().lower()
             pinned_sk = state.cartridges.pinned_skill
             skill_hdr = raw_skill_hdr if raw_skill_hdr else (pinned_sk or "")
+
+            explicit_skill: SkillSlotSpec | None = None
+            explicit_scale_a: float | None = None
+            explicit_skill_b: SkillSlotSpec | None = None
+            explicit_scale_b: float | None = None
             explicit_source = "header" if raw_skill_hdr else "pinned"
-            explicit_skill: SkillSlotSpec | None = state.manifest.skill_by_name(skill_hdr) if skill_hdr else None
+
+            if raw_skill_hdr and raw_skill_hdr not in ("off", "memory", "auto"):
+                na, sa, nb, sb = parse_layered_skill_header(raw_skill_hdr)
+                if na:
+                    explicit_skill = state.manifest.skill_by_name(na)
+                    explicit_scale_a = sa
+                if nb:
+                    explicit_skill_b = state.manifest.skill_by_name(nb)
+                    explicit_scale_b = sb
+            elif session_override is not None and raw_skill_hdr not in ("off", "memory"):
+                explicit_skill = state.manifest.skill_by_name(session_override.skill_a or "")
+                explicit_scale_a = session_override.scale_a
+                if session_override.skill_b:
+                    explicit_skill_b = state.manifest.skill_by_name(session_override.skill_b)
+                    explicit_scale_b = session_override.scale_b
+                explicit_source = f"session:{session_override.session_id}"
+            elif skill_hdr and skill_hdr not in ("off", "memory", "auto"):
+                na, sa, nb, sb = parse_layered_skill_header(skill_hdr)
+                if na:
+                    explicit_skill = state.manifest.skill_by_name(na)
+                    explicit_scale_a = sa
+                if nb:
+                    explicit_skill_b = state.manifest.skill_by_name(nb)
+                    explicit_scale_b = sb
 
             if not is_user_turn:
                 reason = "aux" if is_aux else str(norm_msgs[-1].get("role") if norm_msgs else "empty")
@@ -1574,18 +1678,46 @@ def make_handler(state: FOKProxyState):
                     analyze_tool_exploration(norm_msgs) if not is_aux else (0, "", [])
                 )
                 tool_skill: SkillSlotSpec | None = None
+                tool_scale_a: float | None = None
+                tool_skill_b: SkillSlotSpec | None = None
+                tool_scale_b: float | None = None
                 tool_skill_source: str | None = None
+                tool_prefill_hints: list[str] = []
                 if not is_aux and reason == "tool":
                     if skill_hdr in ("off", "memory"):
                         tool_skill = None
                     elif explicit_skill is not None:
                         tool_skill = explicit_skill
+                        tool_scale_a = explicit_scale_a
+                        tool_skill_b = explicit_skill_b
+                        tool_scale_b = explicit_scale_b
                         tool_skill_source = explicit_source
                     elif state.enable_skills and trigger_user_text:
                         carried = state.get_sticky_turn_skill(scope_str, trigger_user_text)
                         if carried is not None:
                             tool_skill = carried
                             tool_skill_source = "tool_carry"
+
+                    # Generalized Probe Bus: optional tool-return phase probe (e.g., ch=15 phase_synthesize)
+                    tr_channels = state.probe_bus.active_channels_for_trigger("tool_return")
+                    if tr_channels:
+                        tr_hits: dict[int, float] = {}
+                        for sp_ch in tr_channels:
+                            tr_hits.update(state.backend.probe_bus(base_payload, channel=sp_ch.channel))
+                        tr_res = state.probe_bus.dispatch_hits(
+                            "tool_return",
+                            tr_hits,
+                            {"scope": scope_str, "tool_count": tool_count, "user_text": trigger_user_text},
+                        )
+                        if tr_res.layer_style:
+                            st_spec = state.manifest.skill_by_name(tr_res.layer_style)
+                            if st_spec is not None:
+                                if tool_skill is None:
+                                    tool_skill = st_spec
+                                    tool_skill_source = "probe_bus:tool_return"
+                                elif st_spec.slot != tool_skill.slot and tool_skill_b is None:
+                                    tool_skill_b = st_spec
+                        tool_prefill_hints.extend(tr_res.prefill_hints)
 
                 q_prev_tool = (
                     "[redacted]"
@@ -1602,24 +1734,45 @@ def make_handler(state: FOKProxyState):
                 )
                 if tool_skill is not None:
                     LOG.info(
-                        "Tool-loop skill active (%s): skill=%s slot=%d scale=%.2f (tools=%d, q=%r)",
-                        tool_skill_source, tool_skill.name, tool_skill.slot, tool_skill.scale,
-                        tool_count, trigger_user_text[:60],
+                        "Tool-loop skill active (%s): skill=%s%s slot=%d scale=%.2f (tools=%d, q=%r)",
+                        tool_skill_source,
+                        tool_skill.name,
+                        f"+{tool_skill_b.name}" if tool_skill_b else "",
+                        tool_skill.slot,
+                        tool_scale_a if tool_scale_a is not None else tool_skill.scale,
+                        tool_count,
+                        trigger_user_text[:60],
                     )
                 else:
                     LOG.info("Passthrough turn (last_role=%s, aux=%s)", norm_msgs[-1].get("role") if norm_msgs else None, is_aux)
                 observe_auto = bool(state.auto_learn and not is_aux and tool_count >= state.auto_learn_min_tools)
                 obs: dict[str, Any] = {"content": "", "saw_tool_calls": False, "finish_reason": None, "completed": False}
+                tool_prefill = (
+                    "<|message_model|><|content_thinking|>\n" + "\n".join(tool_prefill_hints) + "\n"
+                    if tool_prefill_hints
+                    else None
+                )
                 try:
-                    stream_ctx = (
-                        state.backend.open_adapter_replay(
+                    if tool_skill is not None:
+                        replay_kw: dict[str, Any] = {
+                            "slot": tool_skill.slot,
+                            "scale": tool_scale_a if tool_scale_a is not None else tool_skill.scale,
+                        }
+                        if tool_skill_b is not None:
+                            replay_kw["slot_b"] = tool_skill_b.slot
+                            replay_kw["scale_b"] = tool_scale_b if tool_scale_b is not None else tool_skill_b.scale
+                        if tool_prefill is not None:
+                            replay_kw["fok_prefill"] = tool_prefill
+                        stream_ctx = state.backend.open_adapter_replay(base_payload, **replay_kw)
+                    elif tool_prefill is not None:
+                        stream_ctx = state.backend.open_adapter_replay(
                             base_payload,
-                            slot=tool_skill.slot,
-                            scale=tool_skill.scale,
+                            slot=state.memory_slot_id,
+                            scale=0.0,
+                            fok_prefill=tool_prefill,
                         )
-                        if tool_skill is not None
-                        else state.backend.open_passthrough(base_payload, ephemeral=is_aux)
-                    )
+                    else:
+                        stream_ctx = state.backend.open_passthrough(base_payload, ephemeral=is_aux)
                     with stream_ctx as resp:
                         if want_stream:
                             self._stream_passthrough(resp, observer=obs if observe_auto else None)
@@ -1696,14 +1849,44 @@ def make_handler(state: FOKProxyState):
             gpu_skill = sig.skill
             sig_ms = sig.latency_ms
 
-            # Explicit (header or dashboard-pinned) skills compose with Read/Write FOK instead of being dropped!
+            # Explicit (header, per-session, or dashboard-pinned) skills compose with Read/Write FOK instead of being dropped!
             chosen_skill: SkillSlotSpec | None = None
+            chosen_scale_a: float | None = None
+            layered_skill: SkillSlotSpec | None = None
+            layered_scale_b: float | None = None
             skill_source = "pass0_gpu"
             if explicit_skill is not None:
                 chosen_skill = explicit_skill
+                chosen_scale_a = explicit_scale_a
+                layered_skill = explicit_skill_b
+                layered_scale_b = explicit_scale_b
                 skill_source = explicit_source
             elif (not did_read and not did_write) and gpu_skill is not None:
                 chosen_skill = gpu_skill
+                if sig.style_skill is not None and sig.style_skill.slot != gpu_skill.slot:
+                    layered_skill = sig.style_skill
+
+            # Generalized Probe Bus: optional Turn-Entry (`pass0`) sidecar / hint / style channels
+            bus_prefill_hints: list[str] = []
+            pass0_bus_channels = state.probe_bus.active_channels_for_trigger("pass0")
+            if pass0_bus_channels:
+                bus_hits = dict(sig.bus_hits)
+                if not bus_hits and state.backend.capabilities().extra.get("supports_probe_bus"):
+                    bus_hits.update(state.backend.probe_bus(base_payload))
+                bus_res = state.probe_bus.dispatch_hits(
+                    "pass0",
+                    bus_hits,
+                    {"scope": scope_str, "user_text": user_text},
+                )
+                if bus_res.layer_style and layered_skill is None:
+                    st_spec = state.manifest.skill_by_name(bus_res.layer_style)
+                    if st_spec is not None and (chosen_skill is None or st_spec.slot != chosen_skill.slot):
+                        if chosen_skill is None:
+                            chosen_skill = st_spec
+                            skill_source = "probe_bus:pass0"
+                        else:
+                            layered_skill = st_spec
+                bus_prefill_hints.extend(bus_res.prefill_hints)
 
             # Record active skill for this user turn so subsequent tool-loop turns carry it forward!
             state.set_sticky_turn_skill(scope_str, chosen_skill.name if chosen_skill else None, user_text)
@@ -1715,16 +1898,21 @@ def make_handler(state: FOKProxyState):
             )
 
             q_prev = "[redacted]" if state.dashboard_redact_queries else user_text.replace("\n", " ").strip()[:80]
+            skill_label = (
+                f"{chosen_skill.name}+{layered_skill.name}"
+                if (chosen_skill and layered_skill)
+                else (chosen_skill.name if chosen_skill else None)
+            )
             turn_seq = state.telemetry.record_probe(
                 sig.quadrant,
                 sig_ms,
-                chosen_skill.name if chosen_skill else (f"ref:{ref_meta[0]['cartridge']}" if ref_meta else None),
+                skill_label if skill_label else (f"ref:{ref_meta[0]['cartridge']}" if ref_meta else None),
                 did_read=did_read,
                 did_write=did_write,
                 category=routed_cat,
                 skill_slot=chosen_skill.slot if chosen_skill else None,
                 skill_source=skill_source if chosen_skill else ("ref_cartridge" if ref_meta else None),
-                in_pass=bool(chosen_skill and not ref_block and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
+                in_pass=bool(chosen_skill and not ref_block and not bus_prefill_hints and sig.skill_applied_in_pass and skill_source == "pass0_gpu"),
                 scope=str(write_meta.get("scope", "default")),
                 query_preview=q_prev,
             )
@@ -1736,38 +1924,48 @@ def make_handler(state: FOKProxyState):
             LOG.info(
                 "FOK signal: tok=%s R=%d W=%d cat=%s skill=%s(%s) refs=%s (%.1f ms, has_mem=%s, scope=%s, msgs=%d[%s], tools=%d, q=%r)",
                 sig.raw_token, int(did_read), int(did_write), routed_cat,
-                chosen_skill.name if chosen_skill else None,
+                skill_label,
                 skill_source if chosen_skill else "-",
                 ref_tags,
                 sig_ms, has_mem, scope_str, len(norm_msgs), roles_summary,
                 len(base_payload.get("tools") or []), user_text[:60],
             )
 
-            # KV-cache-safe reference injection: inject `[FOK_MEMORY: Cartridge ...]` via `fok_prefill`
-            # at the tail of the prompt rather than mutating `messages[0]`, preserving 99%+ KV+GDN cache reuse.
+            # KV-cache-safe reference & Probe Bus hint injection via `fok_prefill` tail block
+            extra_blocks = [b for b in ([ref_block] if ref_block else []) + bus_prefill_hints if b]
             ref_prefill = (
-                f"<|message_model|><|content_thinking|>\n"
-                f"{ref_block}\n"
-                f"Use the grounded reference cards above where directly relevant, think carefully, and answer the user directly.\n"
-                if ref_block
+                "<|message_model|><|content_thinking|>\n"
+                + "\n".join(extra_blocks)
+                + "\nUse the grounded reference/context above where directly relevant, think carefully, and answer the user directly.\n"
+                if extra_blocks
                 else None
             )
 
+            # Helper building optional parallel-layer kwargs (only passed when layered so legacy mocks remain compatible)
+            def _layer_kwargs(base_slot: int, base_scale: float, *, add_mem: bool = False) -> dict[str, Any]:
+                kw: dict[str, Any] = {"slot": base_slot, "scale": base_scale}
+                if layered_skill is not None and layered_skill.slot != base_slot:
+                    kw["slot_b"] = layered_skill.slot
+                    kw["scale_b"] = layered_scale_b if layered_scale_b is not None else layered_skill.scale
+                if add_mem and base_slot != state.memory_slot_id and state.backend.capabilities().extra.get("supports_layering"):
+                    kw["mem_scale"] = state.memory_slot_scale
+                return kw
+
             # Quadrant (0, 0): Hybrid / Skill Dispatch, Reference-Only Cartridge, OR Zero-Copy Silent Passthrough
             if not did_read and not did_write:
-                if chosen_skill is not None and (bool(ref_block) or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
+                if chosen_skill is not None and (bool(extra_blocks) or not (sig.skill_applied_in_pass and skill_source == "pass0_gpu")):
                     probe.close()
                     t_rep = time.perf_counter()
+                    eff_sc_a = chosen_scale_a if chosen_scale_a is not None else chosen_skill.scale
                     try:
                         with state.backend.open_adapter_replay(
                             base_payload,
-                            slot=chosen_skill.slot,
-                            scale=chosen_skill.scale,
+                            **_layer_kwargs(chosen_skill.slot, eff_sc_a),
                             fok_prefill=ref_prefill,
                         ) as resp_sk:
                             LOG.info(
                                 "FOK Skill/Hybrid Dispatch (%s): skill=%s slot=%d scale=%.2f refs=%s (probe=%.1f ms, open=%.1f ms, q=%r)",
-                                skill_source, chosen_skill.name, chosen_skill.slot, chosen_skill.scale,
+                                skill_source, skill_label, chosen_skill.slot, eff_sc_a,
                                 [m["cartridge"] for m in ref_meta] if ref_meta else [],
                                 sig_ms, (time.perf_counter() - t_rep) * 1000.0, user_text[:60],
                             )
@@ -1783,7 +1981,7 @@ def make_handler(state: FOKProxyState):
                         self._send_json(502, {"error": str(e)})
                     return
 
-                if ref_block and chosen_skill is None:
+                if extra_blocks and chosen_skill is None:
                     probe.close()
                     try:
                         with state.backend.open_adapter_replay(
@@ -1847,8 +2045,8 @@ def make_handler(state: FOKProxyState):
                     "Do not claim you lack persistent memory and do not manually write memory files unless asked; acknowledge concisely and continue helping the user.\n"
                 )
 
-            if ref_block:
-                fok_prefill += f"{ref_block}\n"
+            if extra_blocks:
+                fok_prefill += "\n".join(extra_blocks) + "\n"
 
             if did_write:
                 state.begin_pending_write()
@@ -1858,16 +2056,16 @@ def make_handler(state: FOKProxyState):
             replay_base = base_payload
             try:
                 if chosen_skill is not None:
-                    # Compose Read/Write-FOK memories (`fok_prefill`) WITH the active pinned/header Skill Cartridge!
+                    # Compose Read/Write-FOK memories (`fok_prefill`) WITH the active pinned/header/layered Skill Cartridge!
+                    eff_sc_a = chosen_scale_a if chosen_scale_a is not None else chosen_skill.scale
                     LOG.info(
                         "FOK Memory + Skill Composed (%s): R=%d W=%d skill=%s slot=%d scale=%.2f refs=%s",
-                        skill_source, int(did_read), int(did_write), chosen_skill.name,
-                        chosen_skill.slot, chosen_skill.scale, [m["cartridge"] for m in ref_meta] if ref_meta else [],
+                        skill_source, int(did_read), int(did_write), skill_label,
+                        chosen_skill.slot, eff_sc_a, [m["cartridge"] for m in ref_meta] if ref_meta else [],
                     )
                     replay_ctx = state.backend.open_adapter_replay(
                         replay_base,
-                        slot=chosen_skill.slot,
-                        scale=chosen_skill.scale,
+                        **_layer_kwargs(chosen_skill.slot, eff_sc_a, add_mem=bool(did_read and total_prompt_chars <= 48000)),
                         fok_prefill=fok_prefill,
                     )
                 elif skip_slot0_write_only:

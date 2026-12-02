@@ -37,7 +37,9 @@ class FOKSignal:
     did_write: bool = False
     routed_category: str | None = None
     skill: SkillSlotSpec | None = None
-    skill_applied_in_pass: bool = False  # True when backend already activated the skill slot during probe!
+    style_skill: SkillSlotSpec | None = None  # Optional parallel-layered style cartridge (Slots 13..15)
+    skill_applied_in_pass: bool = False       # True when backend already activated the skill slot during probe!
+    bus_hits: dict[int, float] = field(default_factory=dict)  # Generalized Probe Bus channel -> calibrated score
     raw_token: str | None = None
     latency_ms: float = 0.0
 
@@ -149,9 +151,21 @@ class FOKBackend(ABC):
         slot: int,
         scale: float = 1.0,
         fok_prefill: str | None = None,
+        slot_b: int | None = None,
+        scale_b: float = 0.0,
+        mem_scale: float = 0.0,
     ) -> ByteLineStream:
-        """Open a streaming replay with Post-Coda SwiGLU `slot` active and optional `fok_prefill`."""
+        """Open a streaming replay with Post-Coda SwiGLU `slot` (and optional parallel layers) active."""
         raise NotImplementedError
+
+    def probe_bus(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        channel: int | None = None,
+    ) -> dict[int, float]:
+        """Optional: run a KV-cached Probe Bus query (sweep Rows 12..31 if channel is None, else targeted channel 0..31)."""
+        return {}
 
     @abstractmethod
     def run_completion(self, payload: dict[str, Any]) -> dict[str, Any]:

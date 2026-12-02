@@ -12,7 +12,8 @@ from .backends import (
 )
 from .cartridges import CartridgeManager, build_fokpkg_v2, verify_fokpkg_v2
 from .client import UnifiedFOKClient
-from .manifest import BankManifest, SidecarArtifact, SkillSlotSpec
+from .manifest import BankManifest, CHANNEL_TOKEN_IDS, SidecarArtifact, SkillSlotSpec, sentinel_token_for_slot
+from .probe_bus import ProbeBusRegistry, ProbeChannelSpec, SessionCapabilityManager, SessionCapabilityState
 from .ref_gate import CalibratedRefGate
 from .sqlite_store import SQLiteMemoryStore
 from .store import (

@@ -32,7 +32,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
-from ..manifest import BankManifest, SkillSlotSpec
+from ..manifest import (
+    BankManifest,
+    CHANNEL_TOKEN_IDS,
+    SkillSlotSpec,
+    TARGETED_BUS_HIT_TOKEN,
+)
 from ..store import CATEGORY_LIST
 from .base import (
     BackendCapabilities,
@@ -55,6 +60,15 @@ UNIFIED_TOKENS: dict[str, tuple[bool, bool, str | None]] = {
 }
 
 
+# Probe Bus sentinel token -> channel index (0..31):
+#   0..11  -> Domain/Skill Slots 1..12
+#   12..14 -> Style/Voice Slots 13..15
+#   15..31 -> 17 Generalized Metacognitive / External-Tool Bus Channels
+BUS_TOKEN_TO_CHANNEL: dict[str, int] = {
+    f"<|unused_{tok_id}|>": ch for ch, tok_id in enumerate(CHANNEL_TOKEN_IDS)
+}
+
+
 def pack_ctrl(
     alpha: float,
     vec_id: int = 1,
@@ -63,7 +77,7 @@ def pack_ctrl(
     reader_slot: int = 0,
     is_lin: int = 0,
 ) -> int:
-    """Pack Stage D.2 / Stage H 32-bit `fok_ctrl` control word (magic=0x6)."""
+    """Pack Stage D.2 / Stage H / V3 Probe Bus 32-bit `fok_ctrl` control word (magic=0x6)."""
     aq = max(0, min(8191, int(round(alpha * 256.0))))
     val = (
         (0x6 << 28)
@@ -77,11 +91,65 @@ def pack_ctrl(
     return val - 0x100000000 if val >= 0x80000000 else val
 
 
-def pack_adapter_ctrl(scale: float = 1.0, slot: int = 0) -> int:
-    """Pack Stage E / Multi-Slot 32-bit `fok_ctrl` word (magic=0x7) enabling Post-Coda SwiGLU `slot`."""
-    aq = max(0, min(8191, int(round(scale * 256.0))))
-    val = (0x7 << 28) | ((slot & 0x3) << 16) | aq
+def pack_bus_sweep_ctrl() -> int:
+    """Pack `magic=0x6, gate_mode=6` control word for KV-cached Style + Metacognitive Bus sweep (Rows 12..31)."""
+    return pack_ctrl(alpha=0.0, vec_id=0, gate_mode=6, scope=0, reader_slot=0, is_lin=0)
+
+
+def pack_bus_target_ctrl(channel: int) -> int:
+    """Pack `magic=0x6, gate_mode=7` control word for targeted single-channel Probe Bus check (ch 0..31 -> 200023)."""
+    if not (0 <= channel < 32):
+        raise ValueError(f"Probe Bus channel must be in 0..31; got {channel}")
+    lo = channel & 0xF
+    hi = (channel >> 4) & 0x1
+    gm = 7 | (hi << 3)
+    return pack_ctrl(alpha=0.0, vec_id=lo, gate_mode=gm, scope=0, reader_slot=0, is_lin=0)
+
+
+def pack_adapter_ctrl(
+    scale: float = 1.0,
+    slot: int = 0,
+    *,
+    slot_b: int = 0,
+    scale_b: float = 0.0,
+    mem_scale: float = 0.0,
+) -> int:
+    """Pack V3 16-slot parallel-additive 32-bit `fok_ctrl` word (magic=0x7).
+
+    100% bit-exact backward compatible with legacy callers when `slot_b=0, scale_b=0.0, mem_scale=0.0`:
+      bits 31..28 : magic = 0x7
+      bits 27..24 : mem_q (Slot 0 memory additive scale = mem_q / 8.0; 0 = off)
+      bits 23..20 : slot_b (0..15, second parallel additive layer)
+      bits 19..16 : slot_a (0..15, primary slot)
+      bits 15..10 : scale_b_q (scale_b = scale_b_q / 32.0; 0 = off)
+      bits  9..0  : scale_a_q (scale_a = scale_a_q / 256.0; 0.0..3.99)
+    """
+    aq = max(0, min(1023, int(round(scale * 256.0))))
+    bq = max(0, min(63, int(round(scale_b * 32.0)))) if scale_b > 0.0 else 0
+    mq = max(0, min(15, int(round(mem_scale * 8.0)))) if mem_scale > 0.0 else 0
+    sb = (slot_b & 0xF) if bq > 0 else 0
+    val = (
+        (0x7 << 28)
+        | ((mq & 0xF) << 24)
+        | (sb << 20)
+        | ((slot & 0xF) << 16)
+        | (bq << 10)
+        | aq
+    )
     return val - 0x100000000 if val >= 0x80000000 else val
+
+
+def inspect_bus_token(delta: dict[str, Any]) -> tuple[str | None, int | None, bool]:
+    """Detect a Probe Bus sentinel token (`200025..200056`, `200007`, `200009`) or targeted hit (`200023`)."""
+    txt = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
+    if not txt:
+        return None, None, False
+    if TARGETED_BUS_HIT_TOKEN in txt:
+        return TARGETED_BUS_HIT_TOKEN, None, True
+    for tok_s, ch in BUS_TOKEN_TO_CHANNEL.items():
+        if tok_s in txt:
+            return tok_s, ch, False
+    return None, None, False
 
 
 def inspect_delta_signal(delta: dict[str, Any]) -> tuple[str | None, bool, bool, str | None]:
@@ -284,9 +352,24 @@ class LoomBackend(FOKBackend):
         self._pending_checkpoints: dict[str, tuple[str, float, int]] = {}
         self._ckpt_seq = 0
         self._checkpoints_supported: bool | None = None if enable_checkpoints else False
+        self._bank_dims_cache: tuple[int, int] | None = None  # (num_slots, num_probes)
+
+    def _detect_bank_dims(self) -> tuple[int, int]:
+        """Auto-detect `(num_slots, num_probes)` from on-disk `fok_coda_adapter.gguf` (4/3 legacy or 16/32 V3)."""
+        if self._bank_dims_cache is not None:
+            return self._bank_dims_cache
+        info = self.read_bank_slot_weights()
+        if info and info.get("ad_wg") is not None:
+            n_slots = int(info["ad_wg"].shape[0])
+            sp_w = info.get("skill_probe_w")
+            n_probes = int(sp_w.shape[0]) if (sp_w is not None and sp_w.ndim == 2) else max(0, n_slots - 1)
+            self._bank_dims_cache = (n_slots, n_probes)
+            return self._bank_dims_cache
+        return (4, 3)
 
     def capabilities(self) -> BackendCapabilities:
         can_swap = bool(self.deploy_json is not None and self.deploy_json.exists())
+        max_slots, num_probes = self._detect_bank_dims()
         return BackendCapabilities(
             name="loom",
             supports_native_skill_activation=False,
@@ -299,7 +382,10 @@ class LoomBackend(FOKBackend):
                 "model": self.model,
                 "scope": self.scope,
                 "checkpoints_supported": self._checkpoints_supported,
-                "max_slots": 4,
+                "max_slots": max_slots,
+                "num_probe_channels": num_probes,
+                "supports_layering": max_slots >= 16,
+                "supports_probe_bus": num_probes >= 16,
                 "deploy_json": str(self.deploy_json) if self.deploy_json else None,
             },
         )
@@ -649,14 +735,62 @@ class LoomBackend(FOKBackend):
         slot: int,
         scale: float = 1.0,
         fok_prefill: str | None = None,
+        slot_b: int | None = None,
+        scale_b: float = 0.0,
+        mem_scale: float = 0.0,
     ) -> ByteLineStream:
         req = dict(base_payload)
         req["model"] = req.get("model") or self.model
         req["stream"] = True
-        req["fok_ctrl"] = pack_adapter_ctrl(scale, slot=slot)
+        req["fok_ctrl"] = pack_adapter_ctrl(
+            scale,
+            slot=slot,
+            slot_b=int(slot_b) if (slot_b is not None and scale_b > 0.0) else 0,
+            scale_b=float(scale_b) if (slot_b is not None and scale_b > 0.0) else 0.0,
+            mem_scale=float(mem_scale) if mem_scale > 0.0 else 0.0,
+        )
         if fok_prefill is not None:
             req["fok_prefill"] = fok_prefill
         return self._post_stream_managed(req, use_session=True, use_pending_ckpt=True)
+
+    def probe_bus(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        channel: int | None = None,
+    ) -> dict[int, float]:
+        """Run a lightweight KV-cached Probe Bus query (`gate_mode=6` sweep or `gate_mode=7` targeted check)."""
+        _, num_probes = self._detect_bank_dims()
+        if num_probes < 16:
+            return {}
+        req = dict(base_payload)
+        req["model"] = req.get("model") or self.model
+        req["stream"] = True
+        req["max_tokens"] = 1
+        req["fok_ctrl"] = pack_bus_sweep_ctrl() if channel is None else pack_bus_target_ctrl(channel)
+        stream = self._post_stream_managed(req, use_session=True, use_pending_ckpt=True)
+        hits: dict[int, float] = {}
+        try:
+            for raw_line in stream:
+                s = raw_line.decode("utf-8", "ignore").strip()
+                if not s.startswith("data:"):
+                    continue
+                ds = s[5:].strip()
+                if ds == "[DONE]":
+                    break
+                obj = json.loads(ds)
+                ch0 = (obj.get("choices") or [None])[0]
+                d = (ch0 or {}).get("delta") or {}
+                if d.get("reasoning_content") or d.get("content"):
+                    _, hit_ch, is_tgt = inspect_bus_token(d)
+                    if is_tgt and channel is not None:
+                        hits[channel] = 1.0
+                    elif hit_ch is not None:
+                        hits[hit_ch] = 1.0
+                    break
+        finally:
+            stream.close()
+        return hits
 
     def run_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
         req = dict(payload)
@@ -828,50 +962,55 @@ class LoomBackend(FOKBackend):
         import gguf
         import numpy as np
 
-        if slot not in (1, 2, 3):
-            raise ValueError(f"Loom 4-slot bank supports hot-swapping slots 1..3 (Slot 0 is Memory); got {slot}")
+        max_slots, _ = self._detect_bank_dims()
+        if slot < 1 or slot >= max_slots:
+            raise ValueError(f"Loom {max_slots}-slot bank supports hot-swapping slots 1..{max_slots - 1} (Slot 0 is Memory); got {slot}")
 
         t0 = time.perf_counter()
         with self._swap_lock:
             dep, pkg_dir, bank_path = self._resolve_bank_path()
             if not bank_path.exists():
-                raise FileNotFoundError(f"Missing 4-slot adapter bank at {bank_path}")
+                raise FileNotFoundError(f"Missing adapter bank at {bank_path}")
 
-            # One-time safety backup of the original Stage H bank before first mutation
+            # One-time safety backup of the original bank before first mutation
             orig_backup = pkg_dir / "fok_coda_adapter.gguf.orig"
             if not orig_backup.exists():
                 shutil.copy2(bank_path.resolve(), orig_backup)
 
-            # Read current 4-slot tensors & 3 skill probes
+            # Read current multi-slot tensors & probe bus (works cleanly for both 4-slot/3-probe and 16-slot/32-probe banks!)
             reader = gguf.GGUFReader(str(bank_path))
             tmap = {ten.name: np.array(ten.data, dtype=np.float32).copy() for ten in reader.tensors}
             bank_wg = tmap["fok.ad_wg"]
             bank_wu = tmap["fok.ad_wu"]
             bank_wd = tmap["fok.ad_wd"]
-            if bank_wg.shape[0] != 4:
-                raise ValueError(f"Expected 4-slot bank in {bank_path}, got shape {bank_wg.shape}")
-            sp_w = tmap.get("fok.skill_probe_w", np.zeros((3, 4608), dtype=np.float32))
-            sp_b = tmap.get("fok.skill_probe_b", np.full((3,), -10.0, dtype=np.float32))
+            n_slots = int(bank_wg.shape[0])
+            if slot >= n_slots:
+                raise ValueError(f"Slot {slot} out of range for bank {bank_path} (n_slots={n_slots})")
+            default_n_probes = 32 if n_slots >= 16 else max(1, n_slots - 1)
+            sp_w = tmap.get("fok.skill_probe_w", np.zeros((default_n_probes, 4608), dtype=np.float32))
+            sp_b = tmap.get("fok.skill_probe_b", np.full((default_n_probes,), -10.0, dtype=np.float32))
+            n_probes = int(sp_w.shape[0])
 
             # Patch target slot weights & Pass-0 probe into temp bank (live disk bank untouched!)
             bank_wg[slot] = np.asarray(wg, dtype=np.float32)
             bank_wu[slot] = np.asarray(wu, dtype=np.float32)
             bank_wd[slot] = np.asarray(wd, dtype=np.float32)
-            if probe_w is not None and probe_b is not None:
-                sp_w[slot - 1] = np.asarray(probe_w, dtype=np.float32).reshape(4608)
-                sp_b[slot - 1] = float(probe_b)
-            else:
-                sp_w[slot - 1] = 0.0
-                sp_b[slot - 1] = -10.0
+            if (slot - 1) < n_probes:
+                if probe_w is not None and probe_b is not None:
+                    sp_w[slot - 1] = np.asarray(probe_w, dtype=np.float32).reshape(4608)
+                    sp_b[slot - 1] = float(probe_b)
+                else:
+                    sp_w[slot - 1] = 0.0
+                    sp_b[slot - 1] = -10.0
 
             tmp_bank = pkg_dir / f".fok_coda_adapter.swap.{os.getpid()}.tmp"
             pre_swap_bak = pkg_dir / f".fok_coda_adapter.pre_swap.{os.getpid()}.bak"
             writer = gguf.GGUFWriter(str(tmp_bank), "inkling2_fok_coda_adapter")
-            writer.add_string("fok_adapter.kind", "swiglu_post_coda_4slot_hotswap_h1024")
+            writer.add_string("fok_adapter.kind", f"swiglu_post_coda_{n_slots}slot_hotswap_h{int(bank_wg.shape[1])}")
             writer.add_uint32("fok_adapter.d_model", 2304)
             writer.add_uint32("fok_adapter.hidden", int(bank_wg.shape[1]))
-            writer.add_uint32("fok_adapter.num_slots", 4)
-            writer.add_uint32("fok_adapter.num_skill_probes", 3)
+            writer.add_uint32("fok_adapter.num_slots", n_slots)
+            writer.add_uint32("fok_adapter.num_skill_probes", n_probes)
             writer.add_tensor("fok.ad_wg", np.ascontiguousarray(bank_wg, dtype=np.float32))
             writer.add_tensor("fok.ad_wu", np.ascontiguousarray(bank_wu, dtype=np.float32))
             writer.add_tensor("fok.ad_wd", np.ascontiguousarray(bank_wd, dtype=np.float32))

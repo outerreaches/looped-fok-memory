@@ -16,6 +16,38 @@ from pathlib import Path
 from typing import Any
 
 
+# Verified non-colliding Inkling 2 Mini `unused_` sentinel token IDs for the 32-channel Probe Bus.
+# Skips non-unused reserved IDs: 200008, 200010, 200022, 200024, 200028, 200049.
+CHANNEL_TOKEN_IDS: tuple[int, ...] = (
+    200025, 200026, 200027,                                          # rows 0..2   (Slots 1..3, legacy Stage H!)
+    200029, 200030, 200031, 200032, 200033, 200034, 200035, 200036, 200037,  # rows 3..11 (Domain Slots 4..12)
+    200038, 200039, 200040,                                          # rows 12..14 (Style Slots 13..15)
+    200041, 200042, 200043, 200044, 200045, 200046, 200047, 200048,  # rows 15..22 (Bus 0..7)
+    200050, 200051, 200052, 200053, 200054, 200055, 200056,          # rows 23..29 (Bus 8..14)
+    200007, 200009,                                                  # rows 30..31 (Bus 15..16)
+)
+TARGETED_BUS_HIT_TOKEN_ID = 200023
+TARGETED_BUS_HIT_TOKEN = f"<|unused_{TARGETED_BUS_HIT_TOKEN_ID}|>"
+STYLE_SLOT_RANGE = (13, 15)  # Inclusive style partition on 16-slot banks
+
+
+def sentinel_token_for_slot(slot: int) -> str | None:
+    """Return the canonical non-colliding sentinel token for GPU slot `1..15` (or None for Slot 0)."""
+    if slot <= 0:
+        return None
+    idx = slot - 1
+    if 0 <= idx < 15:
+        return f"<|unused_{CHANNEL_TOKEN_IDS[idx]}|>"
+    return None
+
+
+def sentinel_token_for_bus_channel(channel: int) -> str | None:
+    """Return the canonical non-colliding sentinel token for Probe Bus channel `0..31`."""
+    if 0 <= channel < len(CHANNEL_TOKEN_IDS):
+        return f"<|unused_{CHANNEL_TOKEN_IDS[channel]}|>"
+    return None
+
+
 @dataclass(frozen=True)
 class SkillSlotSpec:
     """Metadata for a mounted Post-Coda SwiGLU capability cartridge slot."""
@@ -25,18 +57,23 @@ class SkillSlotSpec:
     scale: float = 1.0
     sentinel_token: str | None = None
     description: str = ""
+    kind: str = "skill"  # "memory" | "skill" | "hybrid" | "style"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SkillSlotSpec":
+        slot = int(data["slot"])
+        name = str(data["name"]).strip().lower()
+        default_kind = "memory" if slot == 0 or name == "memory" else ("style" if STYLE_SLOT_RANGE[0] <= slot <= STYLE_SLOT_RANGE[1] else "skill")
         return cls(
-            name=str(data["name"]).strip().lower(),
-            slot=int(data["slot"]),
+            name=name,
+            slot=slot,
             scale=float(data.get("scale", 1.0)),
-            sentinel_token=str(data["sentinel_token"]) if data.get("sentinel_token") else None,
+            sentinel_token=str(data["sentinel_token"]) if data.get("sentinel_token") else sentinel_token_for_slot(slot),
             description=str(data.get("description", "")),
+            kind=str(data.get("kind") or default_kind),
         )
 
 

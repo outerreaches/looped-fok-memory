@@ -244,6 +244,7 @@ class _MLXGenerationStream(ByteLineStream):
         adapter_scale: float,
         initial_parser_mode: str,
         prompt_tokens_count: int,
+        adapter_layers: list[tuple[int, float]] | None = None,
     ) -> None:
         self._backend = backend
         self._first_logits = first_logits
@@ -255,6 +256,9 @@ class _MLXGenerationStream(ByteLineStream):
         self._stop_strings = list(stop_strings or [])
         self._adapter_slot = adapter_slot
         self._adapter_scale = adapter_scale
+        self._adapter_layers = list(adapter_layers) if adapter_layers is not None else (
+            [(adapter_slot, adapter_scale)] if (adapter_slot is not None and adapter_scale > 0.0) else []
+        )
         self._mode = initial_parser_mode  # "header" | "thinking" | "text" | "tool"
         self._prompt_tokens_count = prompt_tokens_count
         self._closed = False
@@ -401,6 +405,7 @@ class _MLXGenerationStream(ByteLineStream):
                     self._cache,
                     adapter_slot=self._adapter_slot,
                     adapter_scale=self._adapter_scale,
+                    adapter_layers=self._adapter_layers,
                 )
             mx.clear_cache()
 
@@ -529,6 +534,9 @@ class MLXBackend(FOKBackend):
                 "model_path": self.model_path,
                 "slots": self.sidecars.num_slots if self.sidecars else 0,
                 "max_slots": 32,
+                "num_probe_channels": int(self.sidecars.skill_probe_w.shape[0]) if (self.sidecars and self.sidecars.skill_probe_w is not None) else 0,
+                "supports_layering": True,
+                "supports_probe_bus": True,
                 "skill_probes": bool(self.sidecars and self.sidecars.skill_probe_w is not None),
             },
         )
@@ -639,20 +647,34 @@ class MLXBackend(FOKBackend):
             "active_memory_gb": round(mx.get_active_memory() / 1e9, 2),
         }
 
-    def _apply_swiglu_adapter(self, hidden_last: Any, slot: int, scale: float) -> Any:
-        """Apply Post-Coda SwiGLU residual adapter to `hidden_last` ([1, 1, 2304]) in float32."""
+    def _apply_swiglu_layers(self, hidden_last: Any, layers: list[tuple[int, float]], *, norm_cap_ratio: float = 0.50) -> Any:
+        """Apply 1..N parallel additive Post-Coda SwiGLU adapters with `norm_cap_ratio * ||h||` safety L2 guard."""
         mx, nn, _, _, _, _, _, _, _ = _require_mlx()
-        if self.sidecars is None or self.sidecars.ad_wg is None or slot < 0 or slot >= self.sidecars.num_slots or scale == 0.0:
+        if self.sidecars is None or self.sidecars.ad_wg is None or not layers:
+            return hidden_last
+        valid = [(int(sl), float(sc)) for sl, sc in layers if 0 <= int(sl) < self.sidecars.num_slots and float(sc) > 0.0]
+        if not valid:
             return hidden_last
         orig_dtype = hidden_last.dtype
         x = hidden_last.astype(mx.float32)  # (B, 1, 2304)
-        wg = self.sidecars.ad_wg[slot]      # (H, 2304)
-        wu = self.sidecars.ad_wu[slot]      # (H, 2304)
-        wd = self.sidecars.ad_wd[slot]      # (2304, H)
-        gate = nn.silu(x @ wg.T)
-        up = x @ wu.T
-        delta = (gate * up) @ wd.T
-        return (x + float(scale) * delta).astype(orig_dtype)
+        total_delta = None
+        for slot, scale in valid:
+            wg = self.sidecars.ad_wg[slot]
+            wu = self.sidecars.ad_wu[slot]
+            wd = self.sidecars.ad_wd[slot]
+            d = float(scale) * ((nn.silu(x @ wg.T) * (x @ wu.T)) @ wd.T)
+            total_delta = d if total_delta is None else (total_delta + d)
+        if norm_cap_ratio > 0.0 and total_delta is not None:
+            dh_norm = mx.sqrt(mx.sum(total_delta * total_delta, axis=-1, keepdims=True) + 1e-8)
+            h_norm = mx.sqrt(mx.sum(x * x, axis=-1, keepdims=True) + 1e-8)
+            max_dh = float(norm_cap_ratio) * h_norm
+            guard = mx.minimum(mx.array(1.0, dtype=mx.float32), max_dh / dh_norm)
+            total_delta = total_delta * guard
+        return (x + total_delta).astype(orig_dtype)
+
+    def _apply_swiglu_adapter(self, hidden_last: Any, slot: int, scale: float) -> Any:
+        """Apply single Post-Coda SwiGLU residual adapter to `hidden_last` ([1, 1, 2304]) in float32."""
+        return self._apply_swiglu_layers(hidden_last, [(slot, scale)])
 
     def _project_logits(self, hidden_last: Any) -> Any:
         mx = _require_mlx()[0]
@@ -689,12 +711,16 @@ class MLXBackend(FOKBackend):
         *,
         adapter_slot: int | None = None,
         adapter_scale: float = 1.0,
+        adapter_layers: list[tuple[int, float]] | None = None,
     ) -> Any:
-        """Run one forward step with optional Post-Coda SwiGLU adapter right before `lm_head`."""
+        """Run one forward step with optional 1..N parallel Post-Coda SwiGLU adapters right before `lm_head`."""
         h = self.model.model.language_model(inputs, cache=cache)
         h_last = h[:, -1:, :]
-        if adapter_slot is not None:
-            h_last = self._apply_swiglu_adapter(h_last, adapter_slot, adapter_scale)
+        layers = adapter_layers if adapter_layers is not None else (
+            [(adapter_slot, adapter_scale)] if (adapter_slot is not None and adapter_scale > 0.0) else []
+        )
+        if layers:
+            h_last = self._apply_swiglu_layers(h_last, layers)
         return self._project_logits(h_last)
 
     def _forward_fok_probe_step(
@@ -741,6 +767,8 @@ class MLXBackend(FOKBackend):
         did_write = False
         routed_cat: str | None = None
         chosen_skill: SkillSlotSpec | None = None
+        chosen_style: SkillSlotSpec | None = None
+        bus_hits: dict[int, float] = {}
         read_score = write_score = coda_score = 0.0
         skill_scores_list: list[float] = []
         v_oracle_11 = sc.vecs[1, :2304] if sc is not None else None
@@ -804,14 +832,34 @@ class MLXBackend(FOKBackend):
                 read_p0 = bool(has_memories and (read_score >= 0.0))
                 did_write = bool(write_score >= 0.0)
 
-                if not read_p0 and not did_write and skill_scores_list:
-                    best_k = int(np.argmax(skill_scores_list))
-                    if skill_scores_list[best_k] >= 0.0:
-                        target_slot = best_k + 1
-                        for sp in manifest.slots.values():
-                            if sp.slot == target_slot and sp.name != "memory":
-                                chosen_skill = sp
-                                break
+                if skill_scores_list:
+                    # Generalized Probe Bus hits (Rows 15..31)
+                    for ch_idx in range(15, len(skill_scores_list)):
+                        if skill_scores_list[ch_idx] >= 0.0:
+                            bus_hits[ch_idx] = round(skill_scores_list[ch_idx], 4)
+
+                    if not read_p0 and not did_write:
+                        # Separate Domain (Rows 0..11 -> Slots 1..12) and Style (Rows 12..14 -> Slots 13..15)
+                        dom_scores = skill_scores_list[: min(12, len(skill_scores_list))]
+                        sty_scores = skill_scores_list[12 : min(15, len(skill_scores_list))] if len(skill_scores_list) > 12 else []
+                        if dom_scores:
+                            best_d = int(np.argmax(dom_scores))
+                            if dom_scores[best_d] >= 0.0:
+                                target_slot = best_d + 1
+                                for sp in manifest.slots.values():
+                                    if sp.slot == target_slot and sp.name != "memory":
+                                        chosen_skill = sp
+                                        break
+                        if sty_scores:
+                            best_s = int(np.argmax(sty_scores))
+                            if sty_scores[best_s] >= 0.0:
+                                target_slot = 12 + best_s + 1
+                                for sp in manifest.slots.values():
+                                    if sp.slot == target_slot and sp.name != "memory":
+                                        chosen_style = sp
+                                        break
+                        if chosen_skill is None and chosen_style is not None:
+                            chosen_skill, chosen_style = chosen_style, None
 
             if loop_pass == num_passes - 1:
                 h11_p2_raw = h_mid_raw
@@ -843,11 +891,15 @@ class MLXBackend(FOKBackend):
             coda_score = float(c_sc.item())
             did_read = coda_score >= 0.0
 
-        # 5. Zero-replay Skill Cartridge activation right before lm_head!
+        # 5. Zero-replay Skill Cartridge (and optional parallel Style layer) activation right before lm_head!
         h_last = result_norm[:, -1:, :]
         skill_applied = False
+        in_pass_layers: list[tuple[int, float]] = []
         if not did_read and not did_write and chosen_skill is not None:
-            h_last = self._apply_swiglu_adapter(h_last, chosen_skill.slot, chosen_skill.scale)
+            in_pass_layers.append((chosen_skill.slot, chosen_skill.scale))
+            if chosen_style is not None and chosen_style.slot != chosen_skill.slot:
+                in_pass_layers.append((chosen_style.slot, chosen_style.scale))
+            h_last = self._apply_swiglu_layers(h_last, in_pass_layers)
             skill_applied = True
 
         logits = self._project_logits(h_last)
@@ -859,7 +911,9 @@ class MLXBackend(FOKBackend):
             did_write=did_write,
             routed_category=routed_cat if did_read else None,
             skill=chosen_skill if (not did_read and not did_write) else None,
+            style_skill=chosen_style if (not did_read and not did_write) else None,
             skill_applied_in_pass=skill_applied,
+            bus_hits=bus_hits,
             raw_token=None,
             latency_ms=dt_ms,
         )
@@ -939,6 +993,11 @@ class MLXBackend(FOKBackend):
             sig.latency_ms = (time.perf_counter() - t_total) * 1000.0
             LOG.debug("MLX FOK probe diag: %s", diag)
 
+        active_layers: list[tuple[int, float]] = []
+        if sig.skill is not None and sig.skill_applied_in_pass:
+            active_layers.append((sig.skill.slot, sig.skill.scale))
+            if sig.style_skill is not None and sig.style_skill.slot != sig.skill.slot:
+                active_layers.append((sig.style_skill.slot, sig.style_skill.scale))
         stream = _MLXGenerationStream(
             self,
             first_logits=logits,
@@ -950,6 +1009,7 @@ class MLXBackend(FOKBackend):
             stop_strings=base_payload.get("stop") if isinstance(base_payload.get("stop"), list) else ([base_payload["stop"]] if isinstance(base_payload.get("stop"), str) else None),
             adapter_slot=sig.skill.slot if (sig.skill is not None and sig.skill_applied_in_pass) else None,
             adapter_scale=sig.skill.scale if (sig.skill is not None and sig.skill_applied_in_pass) else 1.0,
+            adapter_layers=active_layers,
             initial_parser_mode="header",
             prompt_tokens_count=len(prefix_ids) + len(self._pf_mm_ids),
         )
@@ -962,18 +1022,28 @@ class MLXBackend(FOKBackend):
         slot: int,
         scale: float = 1.0,
         fok_prefill: str | None = None,
+        slot_b: int | None = None,
+        scale_b: float = 0.0,
+        mem_scale: float = 0.0,
     ) -> ByteLineStream:
+        layers: list[tuple[int, float]] = []
+        if scale > 0.0:
+            layers.append((int(slot), float(scale)))
+        if slot_b is not None and scale_b > 0.0:
+            layers.append((int(slot_b), float(scale_b)))
+        if mem_scale > 0.0:
+            layers.append((0, float(mem_scale)))
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(base_payload)
             cache = self._prefill_with_snapshot(prefix_ids)
             suffix_text = fok_prefill if fok_prefill is not None else PF_MM
             suffix_ids = self._encode_raw(suffix_text)
-            # Prefill suffix up to last-1 token cleanly, then last token with Post-Coda SwiGLU adapter!
+            # Prefill suffix up to last-1 token cleanly, then last token with parallel Post-Coda SwiGLU layers!
             mx = _require_mlx()[0]
             if len(suffix_ids) > 1:
                 self._prefill_chunks(suffix_ids[:-1], cache)
             last_in = mx.array([[suffix_ids[-1]]], dtype=mx.int32)
-            logits = self._forward_logits(last_in, cache, adapter_slot=slot, adapter_scale=scale)
+            logits = self._forward_logits(last_in, cache, adapter_slot=slot, adapter_scale=scale, adapter_layers=layers)
             mx.eval(logits, [c.state for c in cache])
 
         init_mode = "thinking" if (fok_prefill and TOK_THINK in fok_prefill) else "header"
@@ -988,9 +1058,36 @@ class MLXBackend(FOKBackend):
             stop_strings=base_payload.get("stop") if isinstance(base_payload.get("stop"), list) else ([base_payload["stop"]] if isinstance(base_payload.get("stop"), str) else None),
             adapter_slot=slot,
             adapter_scale=scale,
+            adapter_layers=layers,
             initial_parser_mode=init_mode,
             prompt_tokens_count=len(prefix_ids) + len(suffix_ids),
         )
+
+    def probe_bus(
+        self,
+        base_payload: dict[str, Any],
+        *,
+        channel: int | None = None,
+    ) -> dict[int, float]:
+        """Run a KV-cached Probe Bus evaluation on Apple Silicon GPU (< 0.1 ms)."""
+        if self.sidecars is None or self.sidecars.skill_probe_w is None:
+            return {}
+        with self._gpu_lock:
+            prefix_ids = self._render_prompt_ids(base_payload)
+            cache = self._prefill_with_snapshot(prefix_ids)
+            _, _, diag = self._forward_fok_probe_step(
+                self._pf_mm_ids,
+                cache,
+                has_memories=False,
+                enable_skill_gate=True,
+                manifest=BankManifest.memory_only(),
+            )
+        scores = diag.get("skill_scores") or []
+        if channel is not None:
+            if 0 <= channel < len(scores) and scores[channel] >= 0.0:
+                return {channel: round(float(scores[channel]), 4)}
+            return {}
+        return {ch: round(float(scores[ch]), 4) for ch in range(12, len(scores)) if scores[ch] >= 0.0}
 
     def run_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
         content, reasoning = "", ""

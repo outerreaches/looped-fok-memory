@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from .manifest import BankManifest, SkillSlotSpec
+from .manifest import BankManifest, SkillSlotSpec, sentinel_token_for_slot
 from .ref_gate import CalibratedRefGate
 from .sqlite_store import SQLiteMemoryStore
 from .store import ScopePolicyFilter
@@ -494,7 +494,7 @@ class CartridgeManager:
                         for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == slot]:
                             if k_old != "memory":
                                 self.manifest.slots.pop(k_old, None)
-                        sentinel = f"<|unused_{200024 + slot}|>" if slot <= 3 else None
+                        sentinel = sentinel_token_for_slot(slot)
                         # Handle duplicate cartridge loaded in two slots without key collision
                         slot_key = best_name if best_name not in self.manifest.slots else f"{best_name}_s{slot}"
                         self.manifest.slots[slot_key] = SkillSlotSpec(
@@ -782,7 +782,7 @@ class CartridgeManager:
                     for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == slot or k == key]:
                         if k_old != "memory":
                             self.manifest.slots.pop(k_old, None)
-                    sentinel = f"<|unused_{200024 + slot}|>" if slot <= 3 else None
+                    sentinel = sentinel_token_for_slot(slot)
                     self.manifest.slots[key] = SkillSlotSpec(
                         name=key,
                         slot=slot,
