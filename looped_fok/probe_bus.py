@@ -77,7 +77,7 @@ def default_bus_channels() -> list[ProbeChannelSpec]:
             trigger="tool_return",
             action="layer_style",
             target="humanwrite-v2",
-            enabled=False,
+            enabled=True,
             description="Detects transition from tool-loop exploration to final synthesis/writing.",
         ),
         ProbeChannelSpec(
