@@ -42,7 +42,7 @@ When **Read-FOK** or **Write-FOK** fires on GPU:
 
 ### 3. Swappable `28.3 MB` Capability Cartridges (Slots 1–3)
 We realized the exact same on-GPU channel—**Pass-0 FOK gate + Post-Coda SwiGLU adapter**—can package **entire specialist skills** distilled from frontier teachers (like Kimi K3.1 Pro or DeepSeek V4.1 Flash) without touching the frozen `Q4_K_XL` base weights:
-- Multiple `28.3 MB` cartridges (`h=1024`, `7.08M` params) are packed into a single **`113 MB` 4-slot GPU bank** (`Memory / Rust v2 / Voxel Three.js / Z3 SMT`).
+- Multiple `28.3 MB` cartridges (`h=1024`, `7.08M` params) are packed into a single multi-slot GPU bank (`Memory / Rust v2 / Three.js r160 v2 / Z3 SMT / Electronics / RF / Human-Writing`).
 - On-GPU **Pass-0 skill probes** (`55 KB` total) route each turn—including multi-turn follow-ups and topic switches—directly from internal activations, so homonyms like *"Explain how rust forms on iron"* stay completely silent while genuine Rust tasks activate `Slot 1` (`~43 ms` KV-cached replay open) and preserve full tool-calling JSON integrity.
 
 ---
@@ -56,7 +56,7 @@ We tested this architecture across both **behavioral/coding capabilities** and *
 ### Where Capability Cartridges Shine
 - **Rust Systems Coding (`Slot 1`, `28.3 MB`, 82 verified K3.1 Pro traces):** On 25 disjoint held-out systems problems, `clippy_clean@1` (`-D warnings`) jumped from **`64% → 92%` (`+28 pp`)**, surpassing the frontier teacher Kimi K3.1 Pro (`88%`), while `test_pass@1` rose from **`76% → 96%`** (tying K3.1 Pro).
 - **Z3 Formal Verification (`Slot 3`, `28.3 MB`, 38 verified K3.1 Pro traces):** On a genuinely weak domain for small models, held-out `verify_pass@1` jumped from **`60% → 80%` (`+20 pp`)**, closing `62.5%` of the gap to K3.1 Pro (`92%`) with only `11.8K` training tokens.
-- **Voxel Three.js (`Slot 2`, `28.3 MB`, 31 DS4.1 Flash scenes):** `12/12` zero-error first-shot renders on unseen 3D prompts with zero system-prompt instructions.
+- **Three.js r160 v2 (`Slot 2`, `28.3 MB`, 31/60 K3.1 Pro scenes):** Procedural 3D, GLSL shaders, bloom/postprocessing, and single-file interactive HTML scenes (`1.0000` Pass-0 AUC, `0/186` FP).
 - **Personal & Agentic Memory (`Slot 0`):** `11/12` grounded recalls with `0` negative hijacks (vs. `2` hijacks for always-on RAG), `5/5` TP / `0/11` FP autonomous coding-agent write gating, and `100%` silent bit-identity on general turns.
 
 ### Where They Don't (Our Most Important Negative Result)

@@ -93,7 +93,6 @@ Pass `--dashboard` to `looped-fok serve` (strictly opt-in; returns `404` when di
 | :--- | :---: | :--- | :--- | :---: |
 | **Rust Systems v2** | `skill` | 82 `PASS_ALL` Kimi K3.1 Pro (`37.3K` tok) | `n=25`: **`clippy_clean@1`: `64% → 92%` (`+28 pp`, beats K3.1 Pro `88%`)**; `test_pass@1`: **`76% → 96%`** | `0.9975` (`0` FP on iron `"rust"` & C++/Go) |
 | **Three.js r160 v2 (Alpha)** | `skill` | 31/60 Kimi K3.1 Pro scenes (`294.5K` tok) | Val CE `1.47 → 0.93` (`Top1 88.5%`, `ValKL 0.20`); held-out casual campfire rendered cleanly (`409` lines, `0` JS errors) | `1.0000` (`305/306` cal TP, `0/186` FP) |
-| **Voxel Three.js** | `skill` | 31 DS4.1 Flash scenes (`248.8K` tok) | `12/12` zero-error first-shot generalization renders; Val CE `1.34 → 0.87` | `1.0000` (`0/450` FP) |
 | **Z3 SMT** | `skill` | 38 `PASS_ALL` Kimi K3.1 Pro (`11.8K` tok) | `n=25`: **`verify_pass@1`: `60% → 80%` (`+20 pp`, 62.5% gap closed)** | `0.99997` (`0/405` FP) |
 | **Analog SPICE (`ngspice-42`)** | `hybrid` | 20 SPICE cards + `h=1024` adapter | Held-out analog/power `ngspice-42` simulation & convergence oracle | `1.0000` + `CalibratedRefGate` |
 | **RF & Microwave (`ngspice-42`)** | `hybrid` | 22 RF cards + 45 `PASS_ALL` traces | `n=20` live S-param oracle: **`C1 10% → C2 45% → C4b (sc=0.8) 60%` (`+50 pp` vs Base, `+15 pp` vs Ref, super-additive)** | `1.0000` (`0/10` FP) + `CalibratedRefGate` |
