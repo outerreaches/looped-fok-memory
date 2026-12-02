@@ -53,10 +53,6 @@ from pathlib import Path
 from typing import Iterable
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import StratifiedKFold
-from sklearn.preprocessing import StandardScaler
 
 GENERIC_SHORT_SYSTEM = "You are a helpful AI assistant."
 
@@ -235,6 +231,10 @@ def tap_p0(tap_url: str, tap_model: str, token_ids: list[int]) -> np.ndarray:
 
 
 def main() -> None:
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+    from sklearn.preprocessing import StandardScaler
     from tokenizers import Tokenizer
 
     ap = argparse.ArgumentParser(description="Train an agent-agnostic Pass-0 linear skill router.")
