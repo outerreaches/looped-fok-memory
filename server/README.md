@@ -29,9 +29,12 @@ This repository ships the **Python memory store, policy filter, client, and Open
 
 ---
 
-## Stage H — 4-Slot Multi-Skill Bank & On-GPU Pass-0 Skill Gating
+## Stage H / v0.6.0 — 4-Slot & 16-Slot Layered Bank + 32-Ch Probe Bus
 
-To serve **Slot 0 (Memory)** alongside up to **3 capability cartridges (Slots 1–3)** in one Loom 0.3.0 server with native on-GPU Pass-0 routing (zero regex):
+To serve **Slot 0 (Memory)** alongside up to **3 slots (4-slot bank, `113.3 MB`)** or **15 slots (16-slot layered bank, `453.6 MB`, 3-layer parallel additive + 32-channel Probe Bus)** in one Loom 0.3.0 server with native on-GPU Pass-0 routing (zero regex):
+
+> [!NOTE]
+> **Linux `mlock` Ceiling (`15.6 GiB`):** When serving the **16-slot F32 bank (`453.6 MB`)** alongside the `17.6 GB` base model + DSpark drafter, omit `--pool_backing=fixed` from `loom-serve` (use `--parameter_mode=file` alone) to avoid `RESOURCE_EXHAUSTED(8)` on systems with a `16 GiB` `RLIMIT_MEMLOCK` ceiling. On Beelink (128 GB unified RAM), dropping `--pool_backing=fixed` loads cleanly in `~6 s` and leaves `~105 GiB` available RAM.
 
 1. **Train joint Pass-0 skill probes** (`server/train_skill_router.py`) against a Pass-0 tap server (`inkling-fok-tap`) with hard negatives and multi-turn continuations/topic switches.
 2. **Pack the 4-slot bank & patch `llm.loom` + `tokenizer.json`** (`server/build_multislot_bank.py`):

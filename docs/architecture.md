@@ -97,3 +97,37 @@ To make memory reads, writes, updates, and deletions feel completely natural wit
 - **Harness Normalization & Agentic Safety:** Converts `role: "developer"` → `"system"`, preserves multimodal `image_url` content parts, handles `Transfer-Encoding: chunked`, bypasses auxiliary `session-title-llm` calls, reorders trailing harness runtime-context snapshots, and uses `scale=0.0` with `fok_prefill` on agentic/deep-context `(0, 1)` and deep-context `(1, 0)` turns to preserve memory awareness without Slot-0 CoT drift.
 - **Automatic Post-Exploration Memory (`--auto-learn`, enabled by default):** While `role == "tool"` turns pass through without FOK probing, when a multi-step tool loop (`>= 2` tool results) ends with a clean substantial summary (`>= 240` chars, no `tool_calls`, `finish_reason == "stop"`), an ephemeral background distiller (`source: "auto_explore"`, `allow_delete=False`) extracts up to 4 deduplicated durable facts automatically.
 - **Zero-Race Persistence & Observatory:** WAL-mode `SQLiteMemoryStore` + FTS5 BM25 (`<1 ms` bounded top-k retrieval at `10,000` active memories) with a pending-write ordering barrier, REST CRUD + version lineage endpoints, optional Bearer auth/CORS, and an opt-in NERV-styled live observatory dashboard (`--dashboard`).
+
+---
+
+## 7. 16-Slot Parallel Additive Layering & 32-Channel Probe Bus (`v0.6.0`)
+
+`v0.6.0` expands the Post-Coda SwiGLU bank from 4 to **16 resident GPU slots** (`Slot 0 = Memory`, `Slots 1–12 = Domain Skills`, `Slots 13–15 = Style / Persona`, `h=1024`, `453.6 MB` F32) and generalizes the Pass-0 router into a **32-channel Generalized Metacognitive Probe Bus** (`fok.skill_probe_w [32, 4608]`, `fok.skill_probe_b [32]`).
+
+### 7.1 `pack_adapter_ctrl` v2 (3-Layer Parallel Additive Composition, `magic = 0x7`)
+Up to **3 orthogonal cartridges** (`Domain + Style + Memory`) compose simultaneously before `lm_head` with a `0.50 × ||h||` safety norm guard (`< 2 ms/tok`, `0` KV drop). The bit layout is 100% backward compatible with legacy single-layer control words (`slot_b == 0` & `slot_c == 0`):
+
+```
+Bits 31..28 : magic = 0x7
+Bits 27..24 : slot_b (4-bit second layer, 0 = inactive)
+Bits 23..20 : slot_c (4-bit third layer, 0 = inactive; bit 12 enables Slot 0 Memory as Layer C)
+Bits 19..16 : slot_a (4-bit primary slot 0..15)
+Bits 15..13 : scale_b_q (3-bit quantized scale for Layer B, step 0.2 -> 0.0..1.4)
+Bit  12     : slot0_mem_en (when 1, Layer C forces Slot 0 Memory at scale_c)
+Bits 11..9  : scale_c_q (3-bit quantized scale for Layer C, step 0.2 -> 0.0..1.4)
+Bits  8..0  : scale_a_q (9-bit fixed-point scale for Layer A: scale_a = scale_a_q / 256.0)
+```
+
+Pairwise empirical orthogonality across 8 cartridges on 512 real `result_norm` tokens confirms `|cos(memory, skills)| <= 0.004`, `|cos(humanwrite-v2, coding/engineering)| <= 0.064`, and p95 layered `||0.8·a + 0.8·b|| / ||h|| <= 0.357` (well below the `0.50 × ||h||` norm guard).
+
+### 7.2 32-Channel Metacognitive Probe Bus (`gate_mode = 5, 6, 7`)
+- **Channel Map (`CHANNEL_TOKEN_IDS` in `looped_fok/manifest.py`):** 32 verified non-colliding `unused_` sentinel token IDs in `200025..200058` (skipping non-unused IDs `200028` and `200049`), plus `<|unused_200023|>` for targeted single-channel hits:
+  - **Channels `0..14`:** Capability routing (`Slot 1..15`, active on `pass0` when `gate_mode = 5` / `9` / `15`).
+  - **Channels `15..31`:** Generalized metacognitive signals (`ch=15: phase_synthesize` on `tool_return`, `ch=16: needs_verify` on `end_thinking` / `</thought>`, `ch=17..31` reserved for `needs_web_search`, `needs_code_exec`, `needs_clarify`, etc.).
+- **`gate_mode = 6` (Bus Sweep):** Scans `ch=15..31` over a 1-token KV-cached boundary (`span_len >= 1`) and emits the highest-scoring sentinel token (`200041..200058`) if its logit exceeds `0`.
+- **`gate_mode = 7` (Targeted Query):** Evaluates a specific channel `ch` encoded in `vec_id`/`reader_slot` and emits `<|unused_200023|>` on hit.
+- **`</thought>` Boundary Interceptor (`_maybe_intercept_end_thinking`):** When any `end_thinking` channel (such as `ch=16: needs_verify`) is enabled via `POST /fok/bus`, the proxy halts generation at `</thought>`, runs a 1-token KV-cached `probe_bus(..., fok_prefill=...)` check, invokes any registered sidecar/layer action, and resumes visible output seamlessly.
+- **Optional External Control:** `SessionCapabilityManager` (`/fok/session/cartridges`, `X-FOK-Session`) and the zero-dependency stdio MCP server (`looped_fok.mcp_cartridges`) allow explicit per-session layering/pinning/releasing while keeping subconscious Pass-0 autopilot as the default.
+
+### 7.3 `CalibratedRefGate` (`ref_gate.npz`) & KV-Safe `fok_prefill`
+Reference-only and hybrid `.fokpkg` v2 bundles embed a pure-NumPy calibrated TF-IDF + L2 logistic gate (`ref_gate.npz`, auto-trained with OOV-aware L2 normalization and word-priority vocabulary) that filters false-positive reference triggers (`cartridge-forge`: `9/9` TP, `0/19` FP; `electronics-audits`: `5/5` TP, `0/19` FP). Retrieved `[FOK_MEMORY]` payloads are injected via KV-cache-safe `fok_prefill` so prior conversation prefixes remain cached.

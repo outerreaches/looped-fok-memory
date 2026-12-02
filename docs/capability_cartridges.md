@@ -1,6 +1,8 @@
-# FOK-Gated Capability Cartridges (Stage H Multi-Slot Guide)
+# FOK-Gated Capability Cartridges (16-Slot Layered Bank & `.fokpkg` v2 Guide)
 
-In addition to **Slot 0 (Memory)**, Loom 0.3.0's Post-Coda SwiGLU bank supports **3 additional on-GPU capability slots (Slots 1–3)** — each a `28.3 MB` (`h=1024`, `7.08M` param) residual adapter gated by **Pass-0 FOK linear probes** on `[l_out-11; l_out-17]` (`0` extra prompt tokens, `100%` bit-identical base model when silent).
+In addition to **Slot 0 (Memory)**, Inkling 2 Mini's Post-Coda SwiGLU bank supports up to **15 additional on-GPU capability slots** on Loom 0.3.0 (`Slots 1–12` Domain Skills, `Slots 13–15` Style / Persona; up to `31` on MLX) — each a `28.3 MB` (`h=1024`, `7.08M` param) residual adapter gated by **Pass-0 FOK linear probes** on `[l_out-11; l_out-17]` (`0` extra prompt tokens, `100%` bit-identical base model when silent), plus **3-layer parallel additive composition** (`Domain + Style + Memory`) with a `0.50 × ||h||` norm guard.
+
+Cartridges are distributed as SHA-256 verified **`.fokpkg` v2** bundles (`skill`, `style`, `hybrid`, or `reference_only`) and hot-swapped live via `looped-fok cartridges mount` or the `/dashboard` Cartridge Bay. Reference-only and hybrid bundles embed an auto-trained pure-NumPy **`CalibratedRefGate` (`ref_gate.npz`)** to prevent lexical false-positive triggers.
 
 ---
 

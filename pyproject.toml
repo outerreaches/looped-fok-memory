@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "looped-fok-memory"
-version = "0.5.0"
+version = "0.6.0"
 description = "Unified On-GPU Read+Write FOK Memory & Hot-Swappable Capability Cartridges for Looped Transformers"
 readme = "README.md"
 license = {text = "MIT"}

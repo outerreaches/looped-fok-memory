@@ -70,6 +70,11 @@ Could a `28.3 MB` Post-Coda cartridge replace RAG for **brand-new, private factu
 ### 4. Cross-Platform Backends, Automatic Post-Exploration Learning & Live Observatory (`v0.4.0`)
 The exact same `19.95 MB` / `113 MB` `.gguf` FOK sidecars transfer **zero-shot** across both **AMD ROCm (`Loom 0.3.0`)** and **Apple Silicon (`MLX` single-process, `17.4 GB` Metal RAM, zero-replay in-pass skill dispatch)** with `7/7` parity. In agentic coding workflows (`dsh`), automatic Loom GDN+KV checkpoint rewind preserves `99%+` prefix cache hits across `100K+`-token sessions, `--auto-learn` distills durable repo knowledge automatically when a multi-step tool exploration finishes, and `--dashboard` adds an optional zero-dependency live observatory console.
 
+### 5. 16-Slot Layered Cartridges, Calibrated Reference Gates & 32-Ch Probe Bus (`v0.5.0–v0.6.0`)
+- **Hot-Swappable `.fokpkg` v2 Bundles & `CalibratedRefGate`:** Skill, style, hybrid, and reference-only cartridges pack into SHA-256 verified `.fokpkg` v2 bundles with auto-trained pure-NumPy `ref_gate.npz` TF-IDF+L2 gates (`0/19` FP on `cartridge-forge` and `electronics-audits`) and live hot-swapping (`~3.2 s` on Loom, `< 15 ms` on MLX).
+- **16-Slot Bank & 3-Layer Parallel Composition:** Expands the GPU bank to 16 slots (`Slot 0` Memory, `Slots 1–12` Domain Skills, `Slots 13–15` Style/Persona) and lets up to **3 orthogonal cartridges** (`Domain + Style + Memory`) run in parallel before `lm_head` with a `0.50 × ||h||` norm guard (`|cos| <= 0.064` between `humanwrite-v2` and coding/engineering skills).
+- **32-Channel Generalized Metacognitive Probe Bus:** Extends Pass-0 probes beyond memory/skill routing to non-memory metacognitive triggers — including `ch=15: phase_synthesize` (`tool_return`, `0.96875` CV AUC, auto-engaging prose style when tool exploration finishes) and `ch=16: needs_verify` (`end_thinking` / `</thought>`, `1.00000` CV AUC, `4/4` live unseen traces, signaling uncertainty before visible output streams) — alongside optional explicit per-session control via `/fok/session/cartridges` and a zero-dependency stdio MCP server (`looped_fok.mcp_cartridges`).
+
 ---
 
 ## Try It Yourself
