@@ -614,8 +614,12 @@ class CartridgeManager:
                 db_file.write_bytes(zf.read("memories.db"))
                 if "ref_gate.npz" in zf.namelist():
                     raw_gate = zf.read("ref_gate.npz")
-                    gate_file.write_bytes(raw_gate)
                     ref_gate = CalibratedRefGate.from_bytes(raw_gate)
+                    if ref_gate.is_stale:
+                        LOG.info("Embedded ref_gate for %s uses an older feature version; retraining from cards", key)
+                        ref_gate = None
+                    else:
+                        gate_file.write_bytes(raw_gate)
 
             store = SQLiteMemoryStore(db_file, policy=ScopePolicyFilter(), default_top_k=5)
             n_cards = store.count_active()
@@ -623,6 +627,8 @@ class CartridgeManager:
                 if gate_file.exists():
                     try:
                         ref_gate = CalibratedRefGate.from_bytes(gate_file.read_bytes())
+                        if ref_gate.is_stale:
+                            ref_gate = None
                     except Exception:
                         ref_gate = None
                 if ref_gate is None:

@@ -35,7 +35,13 @@ from .store import ScopePolicyFilter
 
 _WORD_RE = re.compile(r"[A-Za-z0-9]+")
 
-# Generic conversational & agentic stopwords excluded from unigrams/bigrams
+# Bump whenever `extract_gate_features` / stopwords change. Gates stamped with an older
+# version are transparently retrained from the cartridge's own cards on mount.
+GATE_FEATURE_VERSION = 2
+
+# Generic conversational, task-verb, & agentic stopwords excluded from unigrams/bigrams
+# so common intent words ("write", "explain", "create", "build", "work") never learn
+# large negative weights that block genuine domain queries.
 _GATE_STOPWORDS = frozenset(
     {
         "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
@@ -47,13 +53,37 @@ _GATE_STOPWORDS = frozenset(
         "just", "also", "into", "onto", "over", "under", "about", "above", "after",
         "before", "between", "during", "through", "while", "because", "since", "until",
         "unless", "though", "although", "here", "there", "then", "now", "please",
-        "help", "make", "give", "tell", "show", "need", "want", "like", "get", "let",
-        "use", "using", "used", "does", "did", "done", "out", "off", "yes", "okay",
-        "sure", "thanks", "thank", "hey", "hello", "hi",
+        "help", "make", "making", "give", "tell", "show", "need", "want", "like",
+        "get", "let", "use", "using", "used", "does", "did", "done", "out", "off",
+        "yes", "okay", "sure", "thanks", "thank", "hey", "hello", "hi",
         "do", "in", "on", "at", "to", "of", "is", "it", "be", "as", "by", "or", "an",
         "we", "me", "my", "so", "no", "if", "up", "us", "am", "go", "he",
+        # Generic task verbs & filler words shared across all domains
+        "write", "writing", "written", "explain", "explaining", "create", "creating",
+        "build", "building", "work", "working", "new", "draft", "drafting", "check",
+        "run", "running", "one", "two", "three", "next", "file", "files", "code",
+        "project", "something", "thing", "add", "update", "fix", "test", "start",
+        "starting", "try", "trying", "keep", "put", "set", "take", "find", "look",
+        "see", "know", "think", "good", "great", "nice", "quick", "short", "simple",
+        "clean", "better", "best", "way", "part", "first", "last", "script",
     }
 )
+
+
+def _light_stem(w: str) -> str:
+    """Deterministic zero-dependency suffix normalizer (e.g. forging/forged/forge -> forg)."""
+    s = w
+    if len(s) >= 5 and s.endswith("ies"):
+        s = s[:-3] + "y"
+    elif len(s) >= 4 and s.endswith("s") and not s.endswith(("ss", "is", "us")):
+        s = s[:-1]
+    if len(s) >= 6 and s.endswith("ing"):
+        s = s[:-3]
+    elif len(s) >= 5 and s.endswith("ed"):
+        s = s[:-2]
+    if len(s) >= 5 and s.endswith("e") and not s.endswith("ee"):
+        s = s[:-1]
+    return s
 
 # Diverse curated background negatives spanning everyday chat, agentic workflows,
 # writing/editing, general coding, DevOps, math, science, and memory queries.
@@ -261,16 +291,23 @@ BACKGROUND_NEGATIVES: tuple[str, ...] = (
 
 
 def extract_gate_features(text: str) -> list[tuple[str, float]]:
-    """Extract weighted word unigrams (1.0), word bigrams (0.8), and char 4-grams (0.25)."""
+    """Extract weighted word unigrams (1.0), stems (0.7), word bigrams (0.8), and char 4-grams (0.25)."""
     raw_words = [t.lower() for t in _WORD_RE.findall(text or "")]
     words = [w for w in raw_words if len(w) >= 2 and w not in _GATE_STOPWORDS]
     feats: list[tuple[str, float]] = []
-    # Word unigrams (primary semantic/entity carrier)
+    # Word unigrams + light stem (primary semantic/entity carrier, resilient to inflections like forging/forge)
+    stems: list[str] = []
     for w in words:
         feats.append((f"w:{w}", 1.0))
-    # Word bigrams (captures multi-word technical phrases like "pack ctrl", "power divider")
+        st = _light_stem(w)
+        stems.append(st)
+        if st != w and len(st) >= 3:
+            feats.append((f"s:{st}", 0.7))
+    # Word bigrams (captures multi-word technical phrases like "pack ctrl", "capability cartridge")
     for i in range(len(words) - 1):
         feats.append((f"b:{words[i]}_{words[i + 1]}", 0.8))
+        if stems[i] != words[i] or stems[i + 1] != words[i + 1]:
+            feats.append((f"sb:{stems[i]}_{stems[i + 1]}", 0.6))
     # Char 4-grams lightly weighted (0.25) so morphology helps without drowning exact entities
     for w in words:
         if len(w) >= 5 and not w.isdigit():
@@ -470,9 +507,8 @@ class CalibratedRefGate:
         self.oov_idf = float(oov_idf)
         self.meta = dict(meta or {})
 
-    def score(self, query: str) -> float:
-        """Return calibrated log-odds margin (`> 0.0` triggers cartridge retrieval)."""
-        feats = extract_gate_features(query)
+    def _score_span(self, text: str) -> float:
+        feats = extract_gate_features(text)
         if not feats:
             return self.b
         counts: dict[str, tuple[int, float]] = {}
@@ -495,6 +531,25 @@ class CalibratedRefGate:
         if sq_norm <= 1e-12:
             return self.b
         return float(dot / math.sqrt(sq_norm) + self.b)
+
+    def score(self, query: str) -> float:
+        """Return calibrated log-odds margin (`> 0.0` triggers cartridge retrieval).
+
+        Evaluates both the full query and (for longer multi-clause prompts) overlapping
+        content-word windows so an explicit domain trigger in one clause is not diluted
+        by target-domain details in the rest of the prompt.
+        """
+        best = self._score_span(query)
+        raw_words = _WORD_RE.findall(query or "")
+        if len(raw_words) > 12:
+            win = 10
+            stride = 4
+            for start in range(0, len(raw_words) - 4, stride):
+                chunk = " ".join(raw_words[start : start + win])
+                sc = self._score_span(chunk)
+                if sc > best:
+                    best = sc
+        return best
 
     def to_bytes(self) -> bytes:
         buf = io.BytesIO()
@@ -521,6 +576,14 @@ class CalibratedRefGate:
             oov_idf = float(np.asarray(z["oov_idf"], dtype=np.float32).reshape(-1)[0]) if "oov_idf" in z else 0.0
             meta = json.loads(str(z["meta_json"].item())) if "meta_json" in z else {}
         return cls(name=name, vocab=vocab, idf=idf, w=w, b=b, oov_idf=oov_idf, meta=meta)
+
+    @property
+    def is_stale(self) -> bool:
+        """True if this gate was trained with an older feature extractor than the runtime's."""
+        try:
+            return int(self.meta.get("feat_version", 1)) < GATE_FEATURE_VERSION
+        except (TypeError, ValueError):
+            return True
 
     @classmethod
     def train_from_cards(
@@ -618,6 +681,7 @@ class CalibratedRefGate:
         )
         cal_meta["vocab_size"] = len(vocab)
         cal_meta["n_cards"] = len(cards)
+        cal_meta["feat_version"] = GATE_FEATURE_VERSION
         return cls(name=name, vocab=vocab, idf=idf, w=w_cal, b=b_cal, oov_idf=oov_idf, meta=cal_meta)
 
     @classmethod
