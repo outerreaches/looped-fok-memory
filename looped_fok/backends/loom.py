@@ -1063,45 +1063,138 @@ class LoomBackend(FOKBackend):
             t_reload = time.perf_counter()
 
             # Step 1: Unregister cleanly BEFORE replacing live bank file on disk
-            try:
-                unreg_mode = self._unregister_cleanly()
-            except Exception:
-                tmp_bank.unlink(missing_ok=True)
-                raise
-
-            # Step 2: Transactional swap on disk with rollback on register failure
-            shutil.copy2(bank_path.resolve(), pre_swap_bak)
-            try:
-                os.replace(tmp_bank, bank_path)
-                self._register_and_wait(dep_reg)
-            except Exception as reg_exc:
-                LOG.error("Loom register failed (%s) — rolling back bank %s from backup", reg_exc, bank_path)
-                try:
-                    if pre_swap_bak.exists():
-                        os.replace(pre_swap_bak, bank_path)
-                    # Best-effort restore of previous registration so server doesn't stay empty
-                    self._unregister_cleanly(drain_timeout_s=2.0, abort_timeout_s=5.0)
-                    self._register_and_wait(dep_reg, ready_timeout_s=20.0)
-                except Exception as rb_exc:
-                    LOG.error("Rollback re-register also failed: %s", rb_exc)
-                finally:
-                    tmp_bank.unlink(missing_ok=True)
-                    pre_swap_bak.unlink(missing_ok=True)
-                raise
-            finally:
-                pre_swap_bak.unlink(missing_ok=True)
-
-            # Reset local checkpoint/session tracking after Loom model reload
-            with self._session_lock:
-                self._session_msg_counts.clear()
-                self._pending_checkpoints.clear()
-
-            reload_ms = round((time.perf_counter() - t_reload) * 1000.0, 1)
+            unreg_mode, reload_ms = self._commit_patched_bank(tmp_bank, bank_path, pre_swap_bak, dep_reg)
             return {
                 "mode": "loom_zero_restart_reload",
                 "unregister": unreg_mode,
                 "slot": slot,
                 "name": name,
+                "pack_ms": pack_ms,
+                "reload_ms": reload_ms,
+                "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
+
+    def _commit_patched_bank(
+        self,
+        tmp_bank: Path,
+        bank_path: Path,
+        pre_swap_bak: Path,
+        dep_reg: dict[str, Any],
+    ) -> tuple[str, float]:
+        """Atomically swap `tmp_bank` -> `bank_path` with Loom unregister/register + rollback on failure."""
+        t_reload = time.perf_counter()
+        try:
+            unreg_mode = self._unregister_cleanly()
+        except Exception:
+            tmp_bank.unlink(missing_ok=True)
+            raise
+
+        shutil.copy2(bank_path.resolve(), pre_swap_bak)
+        try:
+            os.replace(tmp_bank, bank_path)
+            self._register_and_wait(dep_reg)
+        except Exception as reg_exc:
+            LOG.error("Loom register failed (%s) — rolling back bank %s from backup", reg_exc, bank_path)
+            try:
+                if pre_swap_bak.exists():
+                    os.replace(pre_swap_bak, bank_path)
+                self._unregister_cleanly(drain_timeout_s=2.0, abort_timeout_s=5.0)
+                self._register_and_wait(dep_reg, ready_timeout_s=20.0)
+            except Exception as rb_exc:
+                LOG.error("Rollback re-register also failed: %s", rb_exc)
+            finally:
+                tmp_bank.unlink(missing_ok=True)
+                pre_swap_bak.unlink(missing_ok=True)
+            raise
+        finally:
+            pre_swap_bak.unlink(missing_ok=True)
+
+        with self._session_lock:
+            self._session_msg_counts.clear()
+            self._pending_checkpoints.clear()
+
+        reload_ms = round((time.perf_counter() - t_reload) * 1000.0, 1)
+        return unreg_mode, reload_ms
+
+    def clear_slots(self, slots: list[int]) -> dict[str, Any]:
+        """Transactionally zero one or more non-memory GPU slots (1..N-1) and disarm their Pass-0 probes (~2.8s)."""
+        import gguf
+        import numpy as np
+
+        max_slots, _ = self._detect_bank_dims()
+        uniq_slots = sorted({int(s) for s in slots})
+        if not uniq_slots:
+            return {"mode": "loom_noop", "cleared_slots": [], "total_ms": 0.0}
+        for s in uniq_slots:
+            if s < 1 or s >= max_slots:
+                raise ValueError(f"Loom {max_slots}-slot bank supports clearing slots 1..{max_slots - 1} (Slot 0 is Memory); got {s}")
+
+        t0 = time.perf_counter()
+        with self._swap_lock:
+            dep, pkg_dir, bank_path = self._resolve_bank_path()
+            if not bank_path.exists():
+                raise FileNotFoundError(f"Missing adapter bank at {bank_path}")
+
+            orig_backup = pkg_dir / "fok_coda_adapter.gguf.orig"
+            if not orig_backup.exists():
+                shutil.copy2(bank_path.resolve(), orig_backup)
+
+            reader = gguf.GGUFReader(str(bank_path))
+            tmap = {ten.name: np.array(ten.data, dtype=np.float32).copy() for ten in reader.tensors}
+            bank_wg = tmap["fok.ad_wg"]
+            bank_wu = tmap["fok.ad_wu"]
+            bank_wd = tmap["fok.ad_wd"]
+            n_slots = int(bank_wg.shape[0])
+            default_n_probes = 32 if n_slots >= 16 else max(1, n_slots - 1)
+            sp_w = tmap.get("fok.skill_probe_w", np.zeros((default_n_probes, 4608), dtype=np.float32))
+            sp_b = tmap.get("fok.skill_probe_b", np.full((default_n_probes,), -10.0, dtype=np.float32))
+            n_probes = int(sp_w.shape[0])
+            has_tok_gates = "fok.ad_g_w" in tmap and "fok.ad_g_b" in tmap
+            tg_w = tmap.get("fok.ad_g_w", np.zeros((n_slots, 2304), dtype=np.float32))
+            tg_b = tmap.get("fok.ad_g_b", np.full((n_slots,), 10.0, dtype=np.float32))
+
+            for s in uniq_slots:
+                if s >= n_slots:
+                    raise ValueError(f"Slot {s} out of range for bank {bank_path} (n_slots={n_slots})")
+                bank_wg[s] = 0.0
+                bank_wu[s] = 0.0
+                bank_wd[s] = 0.0
+                if (s - 1) < n_probes:
+                    sp_w[s - 1] = 0.0
+                    sp_b[s - 1] = -10.0
+                if has_tok_gates and s < int(tg_w.shape[0]):
+                    tg_w[s] = 0.0
+                    tg_b[s] = 10.0
+
+            tmp_bank = pkg_dir / f".fok_coda_adapter.clear.{os.getpid()}.tmp"
+            pre_swap_bak = pkg_dir / f".fok_coda_adapter.pre_clear.{os.getpid()}.bak"
+            writer = gguf.GGUFWriter(str(tmp_bank), "inkling2_fok_coda_adapter")
+            writer.add_string("fok_adapter.kind", f"swiglu_post_coda_{n_slots}slot_hotswap_h{int(bank_wg.shape[1])}")
+            writer.add_uint32("fok_adapter.d_model", 2304)
+            writer.add_uint32("fok_adapter.hidden", int(bank_wg.shape[1]))
+            writer.add_uint32("fok_adapter.num_slots", n_slots)
+            writer.add_uint32("fok_adapter.num_skill_probes", n_probes)
+            writer.add_tensor("fok.ad_wg", np.ascontiguousarray(bank_wg, dtype=np.float32))
+            writer.add_tensor("fok.ad_wu", np.ascontiguousarray(bank_wu, dtype=np.float32))
+            writer.add_tensor("fok.ad_wd", np.ascontiguousarray(bank_wd, dtype=np.float32))
+            writer.add_tensor("fok.skill_probe_w", np.ascontiguousarray(sp_w, dtype=np.float32))
+            writer.add_tensor("fok.skill_probe_b", np.ascontiguousarray(sp_b, dtype=np.float32))
+            if has_tok_gates:
+                writer.add_tensor("fok.ad_g_w", np.ascontiguousarray(tg_w, dtype=np.float32))
+                writer.add_tensor("fok.ad_g_b", np.ascontiguousarray(tg_b, dtype=np.float32))
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            pack_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            dep_reg = dict(dep)
+            dep_reg["name"] = self.model
+            unreg_mode, reload_ms = self._commit_patched_bank(tmp_bank, bank_path, pre_swap_bak, dep_reg)
+            return {
+                "mode": "loom_zero_restart_clear",
+                "unregister": unreg_mode,
+                "cleared_slots": uniq_slots,
                 "pack_ms": pack_ms,
                 "reload_ms": reload_ms,
                 "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),

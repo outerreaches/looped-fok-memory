@@ -239,22 +239,111 @@ body::after {
 .cart-btn:hover { border-color: var(--amber); color: var(--amber); }
 .cart-btn.on { border-color: var(--cyan); color: var(--cyan); background: rgba(0,200,255,0.08); }
 .cart-btn.ref-on { border-color: var(--green); color: var(--green); background: rgba(57,255,106,0.08); }
+.cart-btn.warn { border-color: rgba(255, 68, 68, 0.55); color: var(--red); }
+.cart-btn.warn:hover { border-color: var(--red); background: rgba(255, 68, 68, 0.14); color: var(--bone); }
 .cart-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.slot-top-right { display: flex; align-items: center; gap: 5px; }
+.slot-eject {
+  background: transparent; border: 1px solid var(--graphite); color: var(--ash);
+  font-family: inherit; font-size: 9.5px; line-height: 1; padding: 2px 5px;
+  cursor: pointer; transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.slot-eject:hover { border-color: var(--red); color: var(--red); background: rgba(255, 68, 68, 0.12); }
+.slot-eject:disabled { opacity: 0.35; cursor: not-allowed; }
+.slot-card.slot-draggable { cursor: grab; }
+.slot-card.dragging { opacity: 0.45; cursor: grabbing; border-color: var(--red) !important; }
+.shelf-list.eject-active {
+  outline: 1px dashed rgba(255, 68, 68, 0.65);
+  outline-offset: 2px;
+  background: rgba(255, 68, 68, 0.04);
+}
+.shelf-list.eject-hover {
+  outline: 2px solid var(--red) !important;
+  background: rgba(255, 68, 68, 0.12) !important;
+  box-shadow: inset 0 0 14px rgba(255, 68, 68, 0.2);
+}
 .cart-sel {
   background: var(--ink); border: 1px solid var(--graphite); color: var(--amber);
   font-family: inherit; font-size: 10px; padding: 2px 5px; text-transform: uppercase;
 }
 .cart-msg { font-size: 10px; color: var(--cyan); min-height: 13px; margin-bottom: 5px; letter-spacing: 0.6px; }
-.shelf-hdr {
-  margin-top: 10px; padding-top: 6px; border-top: 1px dashed var(--graphite);
+.slots-subhdr {
   display: flex; align-items: center; justify-content: space-between;
-  font-size: 10px; color: var(--amber); letter-spacing: 1.2px;
+  font-size: 9.5px; color: var(--cyan); letter-spacing: 1.2px;
+  margin: 2px 0 6px 0; padding: 3px 6px;
+  background: rgba(0, 200, 255, 0.06);
+  border-left: 2px solid var(--cyan);
 }
-.shelf-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; max-height: 230px; overflow-y: auto; }
+.slot-card.drop-target { transition: border-color 0.15s, box-shadow 0.15s, background 0.15s; }
+.slot-list.drag-active .slot-card.drop-target {
+  border: 1px dashed rgba(255, 176, 0, 0.65);
+  border-left: 4px solid var(--amber);
+}
+.slot-card.drop-target.drop-hover {
+  border: 1px solid var(--amber) !important;
+  border-left: 4px solid var(--amber) !important;
+  background: linear-gradient(90deg, rgba(255, 176, 0, 0.22) 0%, rgba(0, 200, 255, 0.08) 100%) !important;
+  box-shadow: 0 0 14px rgba(255, 176, 0, 0.35), inset 0 0 8px rgba(255, 176, 0, 0.18) !important;
+}
+.empty-bays {
+  margin-top: 2px; padding: 6px 7px;
+  border: 1px dashed var(--graphite);
+  background: rgba(10, 12, 16, 0.6);
+  transition: border-color 0.15s, background 0.15s;
+}
+.slot-list.drag-active .empty-bays {
+  border-color: rgba(255, 176, 0, 0.55);
+  background: rgba(255, 176, 0, 0.05);
+}
+.empty-bays-hdr {
+  font-size: 9px; color: var(--ash); letter-spacing: 1.1px;
+  margin-bottom: 5px; display: flex; justify-content: space-between;
+}
+.slot-list.drag-active .empty-bays-hdr { color: var(--amber); }
+.empty-bays-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+.empty-bay-chip {
+  font-size: 9.5px; letter-spacing: 0.8px; padding: 3px 7px;
+  border: 1px dashed var(--graphite); color: var(--ash);
+  background: var(--ink); user-select: none;
+  transition: border-color 0.12s, color 0.12s, background 0.12s, transform 0.12s;
+}
+.empty-bay-chip.style-bay { border-color: rgba(190, 120, 255, 0.45); color: var(--purple); }
+.slot-list.drag-active .empty-bay-chip {
+  border-color: rgba(0, 200, 255, 0.65); color: var(--cyan);
+}
+.slot-list.drag-active .empty-bay-chip.style-bay {
+  border-color: rgba(190, 120, 255, 0.8); color: var(--purple);
+}
+.empty-bay-chip.drop-hover {
+  border: 1px solid var(--amber) !important;
+  color: var(--ink) !important;
+  background: var(--amber) !important;
+  font-weight: 700;
+  transform: scale(1.06);
+}
+.shelf-hdr {
+  margin-top: 16px; padding: 6px 8px;
+  border-top: 2px solid var(--amber);
+  border-bottom: 1px solid rgba(255, 176, 0, 0.28);
+  background: linear-gradient(90deg, rgba(255, 176, 0, 0.14) 0%, rgba(15, 18, 22, 0.85) 100%);
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 10px; font-weight: 700; color: var(--amber); letter-spacing: 1.3px;
+}
+.shelf-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; max-height: 250px; overflow-y: auto; }
 .shelf-item {
   border: 1px solid var(--graphite); background: rgba(15,18,22,0.75);
   padding: 6px 8px; font-size: 10.5px;
+  transition: border-color 0.15s, opacity 0.15s, background 0.15s;
 }
+.shelf-item.draggable { cursor: grab; border-left: 3px solid rgba(0, 200, 255, 0.45); }
+.shelf-item.draggable:hover { border-color: var(--cyan); background: rgba(0, 200, 255, 0.05); }
+.shelf-item.dragging { opacity: 0.45; cursor: grabbing; border-color: var(--amber); }
+.drag-grip {
+  display: inline-block; color: var(--ash); margin-right: 5px;
+  font-size: 11px; letter-spacing: -1px; vertical-align: middle;
+}
+.shelf-item.draggable:hover .drag-grip { color: var(--cyan); }
+.shelf-slot-sel { min-width: 78px; }
 .shelf-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .shelf-name { font-weight: 700; color: var(--bone); letter-spacing: 0.8px; text-transform: uppercase; }
 .shelf-kind { font-size: 9.5px; padding: 1px 5px; border: 1px solid var(--graphite); color: var(--ash); text-transform: uppercase; }
@@ -464,11 +553,16 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
             <option value="auto">ROUTE: AUTO PASS-0</option>
           </select>
           <button class="cart-btn" id="btnRescanCart" title="Rescan .fokpkg cartridge folder">RESCAN</button>
+          <button class="cart-btn warn" id="btnClearSlots" title="Eject all skill & style cartridges (preserves Slot 0 Memory)">CLEAR SLOTS</button>
         </div>
         <div class="cart-msg" id="cartMsg"></div>
+        <div class="slots-subhdr">
+          <span>LOADED GPU SLOTS</span>
+          <span id="slotUsageBadge">--</span>
+        </div>
         <div class="slot-list" id="slotList"></div>
         <div class="shelf-hdr">
-          <span>.FOKPKG V2 SHELF</span>
+          <span>CARTRIDGE LIBRARY · .FOKPKG V2</span>
           <span id="shelfCount">0 BUNDLES</span>
         </div>
         <div class="shelf-list" id="shelfList"></div>
@@ -500,7 +594,7 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
           <span><i class="leg-dot" style="background:var(--amber)"></i>PASS-0 TAP [h11;h17]</span>
           <span><i class="leg-dot" style="background:var(--purple)"></i>CODA (18-23) + MLP64</span>
           <span><i class="leg-dot" style="background:var(--green)"></i>SLOT 0 MEMORY</span>
-          <span><i class="leg-dot" style="background:var(--cyan)"></i>SLOTS 1-3 SKILLS</span>
+          <span><i class="leg-dot" style="background:var(--cyan)"></i><span id="legendSlotsLbl">SLOTS 1-15 SKILLS</span></span>
         </div>
         <span id="flowSchemeLbl">SCHEMATIC · INKLING2_LOOP (24 PHYS → 48 VISITS)</span>
       </div>
@@ -629,6 +723,8 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
     apiKey: sessionStorage.getItem('fok_api_key') || '',
     packets: [],       // real-signal animated packets along the 3D serpentine flow
     activePulse: null, // {ts, didRead, didWrite, skillSlot, skillName, surfaced, inPass, quadrant}
+    draggingCartridge: null, // {name, scale} during drag-and-drop onto a GPU slot
+    draggingSlot: null,      // {slot, name} during drag-out of a GPU slot to eject
   };
 
   if (REQUIRE_AUTH) document.getElementById('btnAuth').style.display = 'inline-block';
@@ -1032,30 +1128,56 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
       selPin.value = curPin;
     }
 
+    const maxSlots = Math.max(4, Number(cart.max_slots || 4));
+    const slotByNum = new Map(slots.map((s) => [Number(s.slot), s]));
+    const shelf = cart.shelf || [];
+    const shelfByName = new Map(shelf.map((c) => [c.name, c]));
+    const canHotSwap = !!cart.supports_hot_swap && !cart.swap_in_progress;
+
+    const legSlots = document.getElementById('legendSlotsLbl');
+    if (legSlots) legSlots.textContent = `SLOTS 1-${maxSlots - 1} SKILLS${maxSlots >= 16 ? ' / STYLE' : ''}`;
+    const slotUsageBadge = document.getElementById('slotUsageBadge');
+    if (slotUsageBadge) {
+      slotUsageBadge.textContent = `${slots.length} / ${maxSlots} ACTIVE` + (canHotSwap ? ' · DROP READY' : '');
+    }
+    const nonMemCount = slots.filter((s) => s.slot > 0 && s.name !== 'memory').length;
+    const btnClear = document.getElementById('btnClearSlots');
+    if (btnClear) btnClear.disabled = !canHotSwap || nonMemCount === 0;
+
     const lastTurn = turns.length ? turns[turns.length - 1] : null;
     const skCounts = tel.skill_dispatches || {};
     const mountedRefSet = new Set((cart.mounted_references || []).map((r) => r.name));
     const slotListEl = document.getElementById('slotList');
-    if (!slotListEl.querySelector('input:focus, input:active')) {
-      slotListEl.innerHTML = slots.map((sp) => {
-        const isMem = sp.name === 'memory';
+    if (!state.draggingCartridge && !state.draggingSlot && !slotListEl.querySelector('input:focus, input:active')) {
+      const occupiedHtml = slots.map((sp) => {
+        const isMem = sp.name === 'memory' || sp.slot === 0;
         const active = isMem ? true : !!snap.enable_skills;
         const count = isMem ? (tel.memory_slot_dispatches || 0) : (skCounts[sp.name] || 0);
         const isHot = lastTurn && (
           (isMem && (lastTurn.did_read || lastTurn.did_write)) ||
           (!isMem && lastTurn.skill === sp.name)
         );
-        const cls = ['slot-card', isMem ? 'slot-mem' : 'slot-skill', !active ? 'slot-off' : '', isHot ? 'slot-hot' : ''].join(' ');
+        const isStyleSlot = maxSlots >= 16 && sp.slot >= 13;
+        const canDragOut = !isMem && canHotSwap;
+        const cls = ['slot-card', isMem ? 'slot-mem' : 'slot-skill', !isMem ? 'drop-target' : '', canDragOut ? 'slot-draggable' : '', !active ? 'slot-off' : '', isHot ? 'slot-hot' : ''].filter(Boolean).join(' ');
         const routeTag = isMem
           ? 'MEM ACTIVE (R|W)'
           : (eng.supports_native_skill_activation ? 'PASS-0 IN-PASS' : (sp.sentinel_token || 'HEADER ONLY'));
-        const refTag = mountedRefSet.has(sp.name) ? ' · +REF' : '';
+        const refTag = mountedRefSet.has(sp.name) ? '<span style="color:var(--green);font-size:9px;margin-left:5px;">+REF</span>' : '';
+        const metaCart = shelfByName.get(sp.name);
+        const gateTag = metaCart && metaCart.has_tok_gate ? '<span style="color:var(--amber);font-size:9px;margin-left:5px;">+GATE</span>' : '';
         const scVal = Number(sp.scale ?? 1).toFixed(2);
+        const dropAttr = !isMem ? ` data-drop-slot="${sp.slot}" title="Drop a cartridge here to replace Slot ${sp.slot} · Drag down to library or click ✕ to eject"` : '';
+        const dragOutAttr = canDragOut ? ` draggable="true" data-drag-slot="${sp.slot}" data-drag-slot-name="${esc(sp.name)}"` : '';
+        const slotLbl = isStyleSlot ? `S${sp.slot} · STYLE` : `SLOT ${sp.slot}`;
+        const ejectBtn = !isMem
+          ? `<button class="slot-eject" ${canHotSwap ? '' : 'disabled'} data-act="eject-slot" data-slot="${sp.slot}" data-name="${esc(sp.name)}" title="Eject ${esc(sp.name)} from Slot ${sp.slot}">✕</button>`
+          : '';
         return `
-          <div class="${cls}">
+          <div class="${cls}"${dropAttr}${dragOutAttr}>
             <div class="slot-top">
-              <span class="slot-name">${esc(sp.name)}${refTag ? `<span style="color:var(--green);font-size:9px;margin-left:5px;">+REF</span>` : ''}</span>
-              <span class="slot-num">SLOT ${sp.slot}</span>
+              <span class="slot-name">${canDragOut ? '<span class="drag-grip" aria-hidden="true">⋮⋮</span>' : ''}${esc(sp.name)}${refTag}${gateTag}</span>
+              <span class="slot-top-right"><span class="slot-num">${slotLbl}</span>${ejectBtn}</span>
             </div>
             <div class="slot-stats">
               <span>SCALE <b id="scLbl_${sp.slot}">${scVal}×</b> · ${esc(routeTag)}</span>
@@ -1070,39 +1192,80 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
           </div>
         `;
       }).join('');
+
+      const emptySlots = [];
+      for (let s = 1; s < maxSlots; s++) {
+        if (!slotByNum.has(s)) emptySlots.push(s);
+      }
+      const emptyBaysHtml = emptySlots.length ? `
+        <div class="empty-bays">
+          <div class="empty-bays-hdr">
+            <span>OPEN GPU BAYS (${emptySlots.length})</span>
+            <span>${canHotSwap ? 'DRAG CARTRIDGE HERE' : 'STANDBY'}</span>
+          </div>
+          <div class="empty-bays-grid">
+            ${emptySlots.map((s) => {
+              const isStyle = maxSlots >= 16 && s >= 13;
+              const lbl = isStyle ? `+ S${s} STYLE` : `+ S${s}`;
+              return `<div class="empty-bay-chip${isStyle ? ' style-bay' : ''}" data-drop-slot="${s}" title="Drop a cartridge here to load into Slot ${s}${isStyle ? ' (Style Layer)' : ''}">${lbl}</div>`;
+            }).join('')}
+          </div>
+        </div>
+      ` : '';
+
+      slotListEl.innerHTML = occupiedHtml + emptyBaysHtml;
     }
 
-    const shelf = cart.shelf || [];
     document.getElementById('shelfCount').textContent = `${shelf.length} BUNDLE${shelf.length === 1 ? '' : 'S'}`;
-    const canHotSwap = !!cart.supports_hot_swap && !cart.swap_in_progress;
     const shelfEl = document.getElementById('shelfList');
-    shelfEl.innerHTML = shelf.length ? shelf.map((c) => {
-      const sz = c.size_bytes >= 1048576 ? `${(c.size_bytes / 1048576).toFixed(1)} MB` : `${(c.size_bytes / 1024).toFixed(1)} KB`;
-      const loadedBadge = c.gpu_slot ? `<span style="color:var(--cyan);margin-left:5px;">[S${c.gpu_slot}]</span>` : '';
-      const refBadge = c.ref_mounted ? `<span style="color:var(--green);margin-left:5px;">[REF:${c.ref_cards}]</span>` : '';
-      let btns = '';
-      if (c.has_memories) {
-        btns += c.ref_mounted
-          ? `<button class="cart-btn ref-on" data-act="unmount-ref" data-name="${esc(c.name)}">UNMOUNT REF</button>`
-          : `<button class="cart-btn" data-act="mount-ref" data-name="${esc(c.name)}">MOUNT REF</button>`;
-      }
-      if (c.has_adapter) {
-        for (const s of [1, 2, 3]) {
-          const isHere = c.gpu_slot === s;
-          btns += `<button class="cart-btn ${isHere ? 'on' : ''}" ${canHotSwap ? '' : 'disabled'} data-act="swap-slot" data-name="${esc(c.name)}" data-slot="${s}" data-scale="${c.recommended_scale}">→ S${s}</button>`;
+    if (!state.draggingCartridge && !state.draggingSlot && !shelfEl.querySelector('select:focus')) {
+      const firstEmptyDomain = (() => {
+        const limit = maxSlots >= 16 ? 12 : (maxSlots - 1);
+        for (let s = 1; s <= limit; s++) if (!slotByNum.has(s)) return s;
+        for (let s = 1; s < maxSlots; s++) if (!slotByNum.has(s)) return s;
+        return 1;
+      })();
+      const firstEmptyStyle = (() => {
+        if (maxSlots >= 16) {
+          for (let s = 13; s < maxSlots; s++) if (!slotByNum.has(s)) return s;
         }
-      }
-      return `
-        <div class="shelf-item">
-          <div class="shelf-top">
-            <span class="shelf-name">${esc(c.name)}${loadedBadge}${refBadge}</span>
-            <span class="shelf-kind k-${esc(c.kind)}">${esc(c.kind.replace('_', ' '))} · ${sz}</span>
+        return firstEmptyDomain;
+      })();
+      shelfEl.innerHTML = shelf.length ? shelf.map((c) => {
+        const sz = c.size_bytes >= 1048576 ? `${(c.size_bytes / 1048576).toFixed(1)} MB` : `${(c.size_bytes / 1024).toFixed(1)} KB`;
+        const loadedBadge = c.gpu_slot ? `<span style="color:var(--cyan);margin-left:5px;">[S${c.gpu_slot}]</span>` : '';
+        const refBadge = c.ref_mounted ? `<span style="color:var(--green);margin-left:5px;">[REF:${c.ref_cards}]</span>` : '';
+        const gateBadge = c.has_tok_gate ? `<span style="color:var(--amber);margin-left:5px;">[GATE]</span>` : '';
+        const canDrag = !!c.has_adapter && canHotSwap;
+        let btns = '';
+        if (c.has_memories) {
+          btns += c.ref_mounted
+            ? `<button class="cart-btn ref-on" data-act="unmount-ref" data-name="${esc(c.name)}">UNMOUNT REF</button>`
+            : `<button class="cart-btn" data-act="mount-ref" data-name="${esc(c.name)}">MOUNT REF</button>`;
+        }
+        if (c.has_adapter) {
+          const defaultSlot = c.gpu_slot || (c.kind === 'style' ? firstEmptyStyle : firstEmptyDomain);
+          let opts = '';
+          for (let s = 1; s < maxSlots; s++) {
+            const occ = slotByNum.get(s);
+            const tag = occ ? `S${s} (${occ.name})` : (maxSlots >= 16 && s >= 13 ? `S${s} · STYLE` : `S${s} · OPEN`);
+            opts += `<option value="${s}"${s === defaultSlot ? ' selected' : ''}>${esc(tag)}</option>`;
+          }
+          btns += `<select class="cart-sel shelf-slot-sel" data-slot-for="${esc(c.name)}" ${canHotSwap ? '' : 'disabled'} title="Pick target GPU slot (or drag this card onto a slot above)">${opts}</select>`;
+          btns += `<button class="cart-btn ${c.gpu_slot ? 'on' : ''}" ${canHotSwap ? '' : 'disabled'} data-act="swap-slot-sel" data-name="${esc(c.name)}" data-scale="${c.recommended_scale}">LOAD</button>`;
+        }
+        return `
+          <div class="shelf-item${canDrag ? ' draggable' : ''}" ${canDrag ? `draggable="true" data-drag-name="${esc(c.name)}" data-drag-scale="${c.recommended_scale}" title="Drag onto any GPU slot above to hot-swap"` : ''}>
+            <div class="shelf-top">
+              <span class="shelf-name">${canDrag ? '<span class="drag-grip" aria-hidden="true">⋮⋮</span>' : ''}${esc(c.name)}${loadedBadge}${refBadge}${gateBadge}</span>
+              <span class="shelf-kind k-${esc(c.kind)}">${esc(c.kind.replace('_', ' '))} · ${sz}</span>
+            </div>
+            ${c.description ? `<div class="slot-desc">${esc(c.description)}</div>` : ''}
+            <div class="shelf-actions">${btns || '<span style="color:var(--red)">UNVERIFIED</span>'}</div>
           </div>
-          ${c.description ? `<div class="slot-desc">${esc(c.description)}</div>` : ''}
-          <div class="shelf-actions">${btns || '<span style="color:var(--red)">UNVERIFIED</span>'}</div>
-        </div>
-      `;
-    }).join('') : '<div class="empty">NO .FOKPKG BUNDLES IN CARTRIDGE DIR</div>';
+        `;
+      }).join('') : '<div class="empty">NO .FOKPKG BUNDLES IN CARTRIDGE DIR</div>';
+    }
 
     // Left: Recent Writes
     document.getElementById('pendingWritesBadge').textContent = `PENDING ${snap.pending_writes || 0}`;
@@ -1421,7 +1584,176 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
     fetchSnapshot();
   });
 
-  document.getElementById('shelfList').addEventListener('click', async (e) => {
+  async function hotSwapCartridge(name, slot, scale, triggerBtn = null) {
+    if (!requireOpsUnlocked()) return;
+    if (!name || !slot || slot < 1) return;
+    setCartMsg(`HOT-SWAPPING ${name.toUpperCase()} -> SLOT ${slot} (~3S)...`);
+    if (triggerBtn) triggerBtn.disabled = true;
+    const r = await fetch('/fok/cartridges/mount', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ name, slot: Number(slot), scale: Number(scale || 0.8) }),
+    });
+    if (!r.ok) { setCartMsg('SWAP ERR: ' + (await r.text()), true); fetchSnapshot(); return; }
+    const d = await r.json();
+    setCartMsg(`SWAPPED ${name.toUpperCase()} -> S${slot} IN ${d.result.elapsed_ms}MS!`);
+    fetchSnapshot();
+  }
+
+  async function ejectGpuSlot(slot, name = '', triggerBtn = null) {
+    if (!requireOpsUnlocked()) return;
+    const s = Number(slot);
+    if (!s || s < 1) return;
+    const lbl = name ? `${name.toUpperCase()} (S${s})` : `SLOT ${s}`;
+    setCartMsg(`EJECTING ${lbl} (~3S)...`);
+    if (triggerBtn) triggerBtn.disabled = true;
+    const r = await fetch('/fok/cartridges/clear', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ slot: s }),
+    });
+    if (!r.ok) { setCartMsg('EJECT ERR: ' + (await r.text()), true); fetchSnapshot(); return; }
+    const d = await r.json();
+    setCartMsg(`EJECTED ${lbl} IN ${d.result.elapsed_ms}MS`);
+    fetchSnapshot();
+  }
+
+  async function clearAllGpuSlots(triggerBtn = null) {
+    if (!requireOpsUnlocked()) return;
+    if (!window.confirm('Clear all skill & style GPU slots (S1+)? Slot 0 (Memory) will be preserved.')) return;
+    setCartMsg('CLEARING ALL NON-MEMORY GPU SLOTS (~3S)...');
+    if (triggerBtn) triggerBtn.disabled = true;
+    const r = await fetch('/fok/cartridges/clear', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ all: true }),
+    });
+    if (!r.ok) { setCartMsg('CLEAR ERR: ' + (await r.text()), true); fetchSnapshot(); return; }
+    const d = await r.json();
+    const n = (d.result.cleared_slots || []).length;
+    setCartMsg(n ? `CLEARED ${n} GPU SLOT${n === 1 ? '' : 'S'} IN ${d.result.elapsed_ms}MS (MEMORY KEPT)` : 'NO SKILL SLOTS LOADED');
+    fetchSnapshot();
+  }
+
+  document.getElementById('btnClearSlots').addEventListener('click', (e) => {
+    clearAllGpuSlots(e.currentTarget);
+  });
+
+  // Bidirectional drag-and-drop:
+  //   1) Drag .shelf-item -> any GPU slot card or open bay chip to load/swap
+  //   2) Drag occupied .slot-card (S1+) -> #shelfList (or click ✕) to eject
+  const shelfListEl = document.getElementById('shelfList');
+  const slotListDomEl = document.getElementById('slotList');
+
+  slotListDomEl.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-act="eject-slot"]');
+    if (!btn) return;
+    await ejectGpuSlot(btn.dataset.slot, btn.dataset.name || '', btn);
+  });
+
+  slotListDomEl.addEventListener('dragstart', (e) => {
+    if (e.target.closest('input, button, select')) {
+      e.preventDefault();
+      return;
+    }
+    const card = e.target.closest('.slot-card[data-drag-slot]');
+    if (!card) return;
+    const slot = Number(card.dataset.dragSlot);
+    const name = card.dataset.dragSlotName || '';
+    state.draggingSlot = { slot, name };
+    card.classList.add('dragging');
+    shelfListEl.classList.add('eject-active');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', JSON.stringify({ ejectSlot: slot, name }));
+    }
+    setCartMsg(`DRAGGING S${slot} (${name.toUpperCase()}) -> DROP ON LIBRARY TO EJECT` + (state.opsUnlocked ? '' : ' [UNLOCK OPS FIRST]'));
+  });
+
+  slotListDomEl.addEventListener('dragend', () => {
+    state.draggingSlot = null;
+    shelfListEl.classList.remove('eject-active', 'eject-hover');
+    slotListDomEl.querySelectorAll('.dragging').forEach((el) => el.classList.remove('dragging'));
+  });
+
+  shelfListEl.addEventListener('dragover', (e) => {
+    if (!state.draggingSlot) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    shelfListEl.classList.add('eject-hover');
+  });
+
+  shelfListEl.addEventListener('dragleave', (e) => {
+    if (!shelfListEl.contains(e.relatedTarget)) {
+      shelfListEl.classList.remove('eject-hover');
+    }
+  });
+
+  shelfListEl.addEventListener('drop', async (e) => {
+    if (!state.draggingSlot) return;
+    e.preventDefault();
+    const payload = state.draggingSlot;
+    state.draggingSlot = null;
+    shelfListEl.classList.remove('eject-active', 'eject-hover');
+    await ejectGpuSlot(payload.slot, payload.name);
+  });
+
+  shelfListEl.addEventListener('dragstart', (e) => {
+    const item = e.target.closest('.shelf-item[draggable="true"]');
+    if (!item) return;
+    const name = item.dataset.dragName;
+    const scale = Number(item.dataset.dragScale || 0.8);
+    state.draggingCartridge = { name, scale };
+    item.classList.add('dragging');
+    slotListDomEl.classList.add('drag-active');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', JSON.stringify({ name, scale }));
+    }
+    setCartMsg(`DRAGGING ${name.toUpperCase()} -> DROP ON ANY GPU SLOT (S1+)` + (state.opsUnlocked ? '' : ' [UNLOCK OPS FIRST]'));
+  });
+
+  shelfListEl.addEventListener('dragend', () => {
+    state.draggingCartridge = null;
+    slotListDomEl.classList.remove('drag-active');
+    shelfListEl.querySelectorAll('.dragging').forEach((el) => el.classList.remove('dragging'));
+    slotListDomEl.querySelectorAll('.drop-hover').forEach((el) => el.classList.remove('drop-hover'));
+  });
+
+  slotListDomEl.addEventListener('dragover', (e) => {
+    if (!state.draggingCartridge) return;
+    const target = e.target.closest('[data-drop-slot]');
+    if (!target) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    if (!target.classList.contains('drop-hover')) {
+      slotListDomEl.querySelectorAll('.drop-hover').forEach((el) => el.classList.remove('drop-hover'));
+      target.classList.add('drop-hover');
+    }
+  });
+
+  slotListDomEl.addEventListener('dragleave', (e) => {
+    const target = e.target.closest('[data-drop-slot]');
+    if (target && !target.contains(e.relatedTarget)) {
+      target.classList.remove('drop-hover');
+    }
+  });
+
+  slotListDomEl.addEventListener('drop', async (e) => {
+    if (!state.draggingCartridge) return;
+    const target = e.target.closest('[data-drop-slot]');
+    if (!target) return;
+    e.preventDefault();
+    target.classList.remove('drop-hover');
+    slotListDomEl.classList.remove('drag-active');
+    const payload = state.draggingCartridge;
+    state.draggingCartridge = null;
+    if (!payload || !payload.name) return;
+    const slot = Number(target.dataset.dropSlot);
+    await hotSwapCartridge(payload.name, slot, payload.scale);
+  });
+
+  shelfListEl.addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
     if (!requireOpsUnlocked()) return;
@@ -1448,20 +1780,12 @@ table.trace tr:hover td { background: rgba(255, 122, 0, 0.06); }
       if (!r.ok) { setCartMsg('UNMOUNT ERR: ' + (await r.text()), true); return; }
       setCartMsg(`UNMOUNTED ${name.toUpperCase()}`);
       fetchSnapshot();
-    } else if (act === 'swap-slot') {
-      const slot = Number(btn.dataset.slot);
+    } else if (act === 'swap-slot-sel') {
+      const card = btn.closest('.shelf-item');
+      const sel = card ? card.querySelector('.shelf-slot-sel') : null;
+      const slot = Number(sel ? sel.value : btn.dataset.slot);
       const scale = Number(btn.dataset.scale || 0.8);
-      setCartMsg(`HOT-SWAPPING ${name.toUpperCase()} -> SLOT ${slot} (~3S)...`);
-      btn.disabled = true;
-      const r = await fetch('/fok/cartridges/mount', {
-        method: 'POST',
-        headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ name, slot, scale }),
-      });
-      if (!r.ok) { setCartMsg('SWAP ERR: ' + (await r.text()), true); fetchSnapshot(); return; }
-      const d = await r.json();
-      setCartMsg(`SWAPPED ${name.toUpperCase()} -> S${slot} IN ${d.result.elapsed_ms}MS!`);
-      fetchSnapshot();
+      await hotSwapCartridge(name, slot, scale, btn);
     }
   });
 

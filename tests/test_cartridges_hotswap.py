@@ -158,6 +158,12 @@ class _MockHotSwapBackend(FOKBackend):
         self.swaps.append({"slot": slot, "name": name, "scale": scale, "has_probe": probe_w is not None})
         return {"mode": "mock_swap", "slot": slot, "name": name}
 
+    def clear_slots(self, slots: list[int]) -> dict:
+        if not hasattr(self, "clears"):
+            self.clears = []
+        self.clears.append(list(slots))
+        return {"mode": "mock_clear", "cleared_slots": list(slots)}
+
 
 def _http_json(
     url: str,
@@ -818,6 +824,77 @@ class TestHotSwapCartridges(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
                 self.assertEqual(backend.last_replay_slot, 2)
+            finally:
+                srv.shutdown()
+                state.close()
+                srv.server_close()
+
+    def test_eject_single_slot_and_clear_all_slots_preserves_memory(self) -> None:
+        """POST /fok/cartridges/clear ejects 1 slot or all non-memory slots while preserving Slot 0."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            cdir = tmp_path / "cartridges"
+            cdir.mkdir()
+            sp_db = _make_ref_db(
+                tmp_path / "spice.db", "ref:spice",
+                [("ngspice_buck", "Buck converter transient startup simulation", ["spice", "buck"])],
+            )
+            sp_gg = _make_adapter_gguf(tmp_path / "spice.gguf", h=1024, seed=7)
+            sp_pr = _make_probe_npz(tmp_path / "spice.npz", seed=7)
+            build_fokpkg_v2(
+                cdir / "spice.fokpkg",
+                name="spice",
+                scope="ref:spice",
+                kind="hybrid",
+                recommended_scale=0.8,
+                memories_db=sp_db,
+                adapter_gguf=sp_gg,
+                router_probe_npz=sp_pr,
+            )
+            manifest = BankManifest.default()
+            backend = _MockHotSwapBackend(force_did_read=False)
+            state = FOKProxyState(
+                "http://127.0.0.1:1", "mock", "inkling-fok-memory", tmp_path / "mem.db",
+                enable_skills=True, backend=backend, manifest=manifest, cartridge_dir=cdir,
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            try:
+                # Mount hybrid cartridge into Slot 2 (also mounts its reference DB)
+                code, d = _http_json(f"{base_url}/fok/cartridges/mount", "POST", {"name": "spice", "slot": 2, "scale": 0.8})
+                self.assertEqual(code, 200)
+                self.assertIn("spice", state.manifest.slots)
+                self.assertIn("spice", state.cartridges._mounted_refs)
+
+                # Slot 0 (Memory) MUST be rejected with 400
+                code, _ = _http_json(f"{base_url}/fok/cartridges/clear", "POST", {"slot": 0})
+                self.assertEqual(code, 400)
+                self.assertIn("memory", state.manifest.slots)
+
+                # Eject Slot 2 cleanly -> removes spice from manifest + unmounts its hybrid ref DB
+                code, d = _http_json(f"{base_url}/fok/cartridges/clear", "POST", {"slot": 2})
+                self.assertEqual(code, 200)
+                self.assertEqual(d["result"]["status"], "cleared")
+                self.assertEqual(d["result"]["cleared_slots"], [2])
+                self.assertNotIn("spice", state.manifest.slots)
+                self.assertNotIn("spice", state.cartridges._mounted_refs)
+                self.assertEqual(backend.clears[-1], [2])
+
+                # Clear all remaining non-memory slots (Slots 1 and 3) -> only Slot 0 Memory remains
+                code, d = _http_json(f"{base_url}/fok/cartridges/clear", "POST", {"all": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(d["result"]["status"], "cleared")
+                self.assertEqual(sorted(d["result"]["cleared_slots"]), [1, 3])
+                self.assertEqual(list(state.manifest.slots.keys()), ["memory"])
+                self.assertEqual(state.manifest.slots["memory"].slot, 0)
+                self.assertEqual(backend.clears[-1], [1, 3])
+
+                # Calling clear all again when already empty is a clean noop
+                code, d = _http_json(f"{base_url}/fok/cartridges/clear", "POST", {"all": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(d["result"]["status"], "noop")
             finally:
                 srv.shutdown()
                 state.close()

@@ -704,6 +704,65 @@ class MLXBackend(FOKBackend):
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def clear_slots(self, slots: list[int]) -> dict[str, Any]:
+        """Zero one or more non-memory GPU slots (1..31) and disarm their Pass-0 probes in Metal RAM (<10ms)."""
+        mx = _require_mlx()[0]
+        if self.sidecars is None:
+            raise RuntimeError("MLXBackend has no FOK sidecars loaded; pass --fok-bank to enable hot-swap.")
+        uniq_slots = sorted({int(s) for s in slots})
+        if not uniq_slots:
+            return {"mode": "mlx_noop", "cleared_slots": [], "elapsed_ms": 0.0}
+        for s in uniq_slots:
+            if s < 1 or s >= 32:
+                raise ValueError(f"MLX clear slot must be in 1..31 (Slot 0 is Memory), got {s}")
+
+        t0 = time.perf_counter()
+        with self._gpu_lock:
+            sc = self.sidecars
+            if sc.ad_wg is None or sc.ad_wu is None or sc.ad_wd is None:
+                return {"mode": "mlx_noop", "cleared_slots": [], "elapsed_ms": 0.0}
+            bank_wg = np.array(sc.ad_wg, dtype=np.float32)
+            bank_wu = np.array(sc.ad_wu, dtype=np.float32)
+            bank_wd = np.array(sc.ad_wd, dtype=np.float32)
+            pw_all = np.array(sc.skill_probe_w, dtype=np.float32) if sc.skill_probe_w is not None else None
+            pb_all = np.array(sc.skill_probe_b, dtype=np.float32) if sc.skill_probe_b is not None else None
+            tg_w_all = np.array(sc.ad_g_w, dtype=np.float32) if sc.ad_g_w is not None else None
+            tg_b_all = np.array(sc.ad_g_b, dtype=np.float32) if sc.ad_g_b is not None else None
+
+            cleared: list[int] = []
+            for s in uniq_slots:
+                if s < bank_wg.shape[0]:
+                    bank_wg[s] = 0.0
+                    bank_wu[s] = 0.0
+                    bank_wd[s] = 0.0
+                    cleared.append(s)
+                if pw_all is not None and pb_all is not None and (s - 1) < pw_all.shape[0]:
+                    pw_all[s - 1] = 0.0
+                    pb_all[s - 1] = -10.0
+                if tg_w_all is not None and tg_b_all is not None and s < tg_w_all.shape[0]:
+                    tg_w_all[s] = 0.0
+                    tg_b_all[s] = 10.0
+
+            sc.ad_wg = mx.array(bank_wg, dtype=mx.float32)
+            sc.ad_wu = mx.array(bank_wu, dtype=mx.float32)
+            sc.ad_wd = mx.array(bank_wd, dtype=mx.float32)
+            to_eval = [sc.ad_wg, sc.ad_wu, sc.ad_wd]
+            if pw_all is not None and pb_all is not None:
+                sc.skill_probe_w = mx.array(pw_all, dtype=mx.float32)
+                sc.skill_probe_b = mx.array(pb_all, dtype=mx.float32)
+                to_eval.extend([sc.skill_probe_w, sc.skill_probe_b])
+            if tg_w_all is not None and tg_b_all is not None:
+                sc.ad_g_w = mx.array(tg_w_all, dtype=mx.float32)
+                sc.ad_g_b = mx.array(tg_b_all, dtype=mx.float32)
+                to_eval.extend([sc.ad_g_w, sc.ad_g_b])
+            mx.eval(*to_eval)
+
+        return {
+            "mode": "mlx_in_memory_clear",
+            "cleared_slots": cleared,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
     def health(self, timeout: float = 5.0) -> dict[str, Any]:
         mx = _require_mlx()[0]
         return {

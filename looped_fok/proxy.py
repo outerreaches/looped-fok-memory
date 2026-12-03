@@ -1649,6 +1649,32 @@ def make_handler(state: FOKProxyState):
                 res = state.cartridges.unmount_reference(name)
                 self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths)})
                 return
+            if parsed.path == "/fok/cartridges/clear":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                clear_all = bool(body.get("all", False))
+                slot_raw = body.get("slot")
+                slots_raw = body.get("slots")
+                try:
+                    if clear_all or (slot_raw is None and slots_raw is None):
+                        res = state.cartridges.clear_gpu_slots(clear_all=True)
+                    elif slots_raw is not None:
+                        if not isinstance(slots_raw, list):
+                            raise ValueError("slots must be a list of integers")
+                        res = state.cartridges.clear_gpu_slots([int(s) for s in slots_raw])
+                    else:
+                        res = state.cartridges.clear_gpu_slots([int(slot_raw)])
+                    state._health_cache = None
+                    self._send_json(200, {"result": res, "cartridges": state.cartridges.snapshot(enable_skills=state.enable_skills, redact_paths=redact_paths)})
+                except (ValueError, TypeError) as e:
+                    self._send_json(400, {"error": str(e)})
+                except NotImplementedError as e:
+                    self._send_json(501, {"error": str(e)})
+                except Exception as e:
+                    LOG.exception("Cartridge slot clear failed")
+                    self._send_json(500, {"error": str(e)})
+                return
             if parsed.path == "/fok/session/cartridges":
                 body = self._read_json_body()
                 if body is None:

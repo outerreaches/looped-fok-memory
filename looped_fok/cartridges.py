@@ -870,6 +870,130 @@ class CartridgeManager:
         finally:
             self._swap_lock.release()
 
+    def clear_gpu_slots(
+        self,
+        slots: list[int] | None = None,
+        *,
+        clear_all: bool = False,
+    ) -> dict[str, Any]:
+        """Eject one or more non-memory GPU slots (`slot >= 1`) and leave them empty.
+
+        Slot 0 (Memory) is ALWAYS preserved. When `clear_all=True`, every currently occupied
+        skill/style slot (`1..max_slots-1`) is cleared in a single atomic backend transaction.
+        Hybrid reference DBs attached exclusively to cleared slots are also unmounted.
+        """
+        if self.backend is None:
+            raise RuntimeError("No inference backend attached to CartridgeManager.")
+        caps = self.backend.capabilities()
+        if not getattr(caps, "supports_hot_swap", False):
+            raise NotImplementedError(f"Backend {caps.name!r} does not support live GPU slot ejection.")
+        max_slots = int(caps.extra.get("max_slots", 4))
+
+        with self._lock:
+            if clear_all:
+                occupied = {
+                    int(sp.slot)
+                    for sp in self.manifest.slots.values()
+                    if int(sp.slot) >= 1 and sp.name != "memory"
+                }
+                occupied.update(s for s in self._slot_to_cartridge.keys() if int(s) >= 1)
+                target_slots = sorted(occupied)
+            else:
+                target_slots = sorted({int(s) for s in (slots or [])})
+
+        for s in target_slots:
+            if s < 1:
+                raise ValueError("Slot 0 is reserved for the Stage E.2 memory adapter and cannot be cleared.")
+            if s >= max_slots:
+                raise ValueError(f"Slot {s} out of range for backend {caps.name!r} (max_slots={max_slots})")
+
+        if not target_slots:
+            return {
+                "status": "noop",
+                "cleared_slots": [],
+                "cleared_names": [],
+                "unmounted_refs": [],
+                "elapsed_ms": 0.0,
+            }
+
+        t0 = time.perf_counter()
+        if not self._swap_lock.acquire(blocking=False):
+            raise RuntimeError("Another GPU cartridge operation is already in progress; wait a few seconds and retry.")
+        try:
+            with self._lock:
+                self._swap_in_progress = True
+            try:
+                backend_res = self.backend.clear_slots(target_slots)
+
+                cleared_names: list[str] = []
+                unmounted_refs: list[str] = []
+                with self._lock:
+                    target_set = set(target_slots)
+                    for s in target_slots:
+                        prev_name = self._slot_to_cartridge.pop(s, None)
+                        self._slot_scales.pop(s, None)
+                        for k_old in [k for k, sp in self.manifest.slots.items() if sp.slot == s and k != "memory"]:
+                            self.manifest.slots.pop(k_old, None)
+                            if k_old not in cleared_names:
+                                cleared_names.append(k_old)
+                        if prev_name and prev_name not in cleared_names:
+                            cleared_names.append(prev_name)
+
+                    if self._pinned_skill and self._pinned_skill != "off" and self._pinned_skill in cleared_names:
+                        LOG.info("Clearing pinned_skill=%r because its slot was ejected", self._pinned_skill)
+                        self._pinned_skill = None
+
+                    # Unmount hybrid reference DBs that belonged to ejected slots (unless still mounted in another slot)
+                    still_loaded = set(self._slot_to_cartridge.values())
+                    for cname in cleared_names:
+                        if cname in still_loaded:
+                            continue
+                        crec = self._catalog.get(cname)
+                        if crec and crec.kind == "hybrid" and cname in self._mounted_refs:
+                            self.unmount_reference(cname)
+                            unmounted_refs.append(cname)
+
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                    self._last_swap_error = None
+                    self._last_swap = {
+                        "ts": time.time(),
+                        "cartridge": None,
+                        "action": "clear_all" if clear_all else "eject",
+                        "cleared_slots": target_slots,
+                        "cleared_names": cleared_names,
+                        "elapsed_ms": elapsed_ms,
+                        "backend": backend_res,
+                    }
+                self.save_state()
+                LOG.info(
+                    "GPU slot clear complete: slots=%s (%s) in %.1f ms",
+                    target_slots,
+                    ", ".join(cleared_names) or "empty",
+                    elapsed_ms,
+                )
+                return {
+                    "status": "cleared",
+                    "cleared_slots": target_slots,
+                    "cleared_names": cleared_names,
+                    "unmounted_refs": unmounted_refs,
+                    "elapsed_ms": elapsed_ms,
+                    "backend": backend_res,
+                }
+            except Exception as exc:
+                with self._lock:
+                    self._last_swap_error = {
+                        "ts": time.time(),
+                        "cartridge": "CLEAR_SLOTS",
+                        "slot": target_slots[0] if len(target_slots) == 1 else "ALL",
+                        "error": str(exc),
+                    }
+                raise
+            finally:
+                with self._lock:
+                    self._swap_in_progress = False
+        finally:
+            self._swap_lock.release()
+
     # ------------------------------------------------------------------
     # Live Config Controls (Scale Sliders, Pinning)
     # ------------------------------------------------------------------

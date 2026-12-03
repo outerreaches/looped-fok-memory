@@ -190,6 +190,10 @@ class FOKBackend(ABC):
         """Optional: hot-swap Post-Coda SwiGLU weights & Pass-0 probe into GPU `slot` (>= 1) at runtime."""
         raise NotImplementedError(f"{type(self).__name__} does not implement live GPU slot hot-swap.")
 
+    def clear_slots(self, slots: list[int]) -> dict[str, Any]:
+        """Optional: eject/zero one or more non-memory GPU slots (`slot >= 1`) and disarm their probes."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement live GPU slot ejection.")
+
     def close(self) -> None:
         """Release any backend resources or connection pools."""
         return None
