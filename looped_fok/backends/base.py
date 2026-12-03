@@ -194,6 +194,10 @@ class FOKBackend(ABC):
         """Optional: eject/zero one or more non-memory GPU slots (`slot >= 1`) and disarm their probes."""
         raise NotImplementedError(f"{type(self).__name__} does not implement live GPU slot ejection.")
 
+    def count_input_tokens(self, messages: list[dict[str, Any]]) -> int | None:
+        """Optional: return exact tokenized prompt length (including chat template) for L5 patch offsets."""
+        return None
+
     def close(self) -> None:
         """Release any backend resources or connection pools."""
         return None

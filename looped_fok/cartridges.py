@@ -32,12 +32,13 @@ import numpy as np
 from .manifest import BankManifest, SkillSlotSpec, sentinel_token_for_slot
 from .ref_gate import CalibratedRefGate
 from .sqlite_store import SQLiteMemoryStore
+from .sensory import SensoryAudioEngine
 from .store import ScopePolicyFilter
 
 LOG = logging.getLogger("looped_fok.cartridges")
 
 FOKPKG_SCHEMA_VERSION = "2.0"
-VALID_KINDS = ("reference_only", "skill", "hybrid", "style")
+VALID_KINDS = ("reference_only", "skill", "hybrid", "style", "sensory_audio")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 _STOPWORDS = frozenset(
     {
@@ -86,6 +87,7 @@ def build_fokpkg_v2(
     router_probe_npz: str | Path | None = None,
     ref_gate_npz: str | Path | bytes | None = None,
     tok_gate_npz: str | Path | bytes | None = None,
+    ridge_l5_npz: str | Path | bytes | None = None,
     auto_ref_gate: bool = True,
     gate: dict[str, Any] | None = None,
     extra_meta: dict[str, Any] | None = None,
@@ -104,6 +106,9 @@ def build_fokpkg_v2(
     if tok_gate_npz is not None:
         raw_tg = tok_gate_npz if isinstance(tok_gate_npz, (bytes, bytearray)) else Path(tok_gate_npz).expanduser().read_bytes()
         entries.append(("tok_gate.npz", bytes(raw_tg)))
+    if ridge_l5_npz is not None:
+        raw_rl5 = ridge_l5_npz if isinstance(ridge_l5_npz, (bytes, bytearray)) else Path(ridge_l5_npz).expanduser().read_bytes()
+        entries.append(("ridge_l5.npz", bytes(raw_rl5)))
     if ref_gate_npz is not None:
         raw_gate = ref_gate_npz if isinstance(ref_gate_npz, (bytes, bytearray)) else Path(ref_gate_npz).expanduser().read_bytes()
         entries.append(("ref_gate.npz", bytes(raw_gate)))
@@ -116,7 +121,7 @@ def build_fokpkg_v2(
         )
         entries.append(("ref_gate.npz", cal_gate.to_bytes()))
     if not entries:
-        raise ValueError("A .fokpkg v2 bundle must contain at least one of memories.db or adapter.gguf")
+        raise ValueError("A .fokpkg v2 bundle must contain at least one of memories.db, adapter.gguf, or ridge_l5.npz")
 
     manifest: dict[str, Any] = dict(extra_meta or {})
     manifest.update(
@@ -237,6 +242,7 @@ class CartridgeRecord:
     has_probe: bool = False
     has_ref_gate: bool = False
     has_tok_gate: bool = False
+    has_sensory_ridge: bool = False
     bundle_sha256: str = ""
     size_bytes: int = 0
     gate: dict[str, Any] = field(default_factory=dict)
@@ -293,6 +299,7 @@ class CartridgeManager:
         self._restoring_state = False
         self._catalog: dict[str, CartridgeRecord] = {}
         self._mounted_refs: dict[str, _MountedRefHandle] = {}
+        self.sensory = SensoryAudioEngine()
         self._slot_to_cartridge: dict[int, str] = {}
         self._slot_scales: dict[int, float] = {
             sp.slot: float(sp.scale) for sp in manifest.slots.values()
@@ -434,6 +441,7 @@ class CartridgeManager:
                             has_probe="router_probe.npz" in files,
                             has_ref_gate="ref_gate.npz" in files,
                             has_tok_gate="tok_gate.npz" in files,
+                            has_sensory_ridge="ridge_l5.npz" in files,
                             bundle_sha256=_sha256_bytes(p.read_bytes()),
                             size_bytes=size,
                             gate=dict(man.get("gate") or {}),
@@ -441,7 +449,35 @@ class CartridgeManager:
                         )
                     found[rec.name] = rec
             self._catalog = found
+            # Auto-mount lightweight L5 sensory ridge matrices (encoders stay lazy until audio arrives)
+            for rec in found.values():
+                if rec.verified and rec.has_sensory_ridge:
+                    try:
+                        self.mount_sensory(rec.name)
+                    except Exception as exc:
+                        LOG.warning("Failed to auto-mount sensory cartridge %s: %s", rec.name, exc)
             return [r.to_dict() for r in found.values()]
+
+    def mount_sensory(self, name: str) -> dict[str, Any]:
+        """Load a verified `.fokpkg` v2 `ridge_l5.npz` into the live `SensoryAudioEngine`."""
+        key = name.strip().lower()
+        with self._lock:
+            rec = self._catalog.get(key)
+            if rec is None:
+                raise KeyError(f"Unknown cartridge {name!r}")
+            if not rec.verified:
+                raise ValueError(f"Cartridge {name!r} failed SHA-256 verification: {rec.error}")
+            if not rec.has_sensory_ridge:
+                raise ValueError(f"Cartridge {name!r} has no ridge_l5.npz payload")
+        ok, msg, _ = verify_fokpkg_v2(rec.path)
+        if not ok:
+            raise ValueError(f"Fail-closed SHA-256 check failed: {msg}")
+        with zipfile.ZipFile(rec.path, "r") as zf:
+            raw_npz = zf.read("ridge_l5.npz")
+        return self.sensory.load_ridge_npz_bytes(key, raw_npz)
+
+    def unmount_sensory(self, name: str) -> dict[str, Any]:
+        return self.sensory.unmount_cartridge(name.strip().lower())
 
     def get_record(self, name: str) -> CartridgeRecord | None:
         with self._lock:
@@ -1090,7 +1126,9 @@ class CartridgeManager:
                 "enable_skills": bool(enable_skills),
                 "pinned_skill": self._pinned_skill,
                 "supports_hot_swap": bool(getattr(caps, "supports_hot_swap", False)) if caps else False,
+                "supports_l5_patch": bool(caps.extra.get("supports_l5_patch", False)) if caps else False,
                 "max_slots": int(caps.extra.get("max_slots", 4)) if caps else 4,
+                "mounted_sensory": self.sensory.mounted_heads,
                 "swap_in_progress": self._swap_in_progress,
                 "last_swap": self._last_swap,
                 "last_swap_error": self._last_swap_error,

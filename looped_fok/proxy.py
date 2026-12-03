@@ -55,6 +55,7 @@ from .cartridges import CartridgeManager
 from .client import EXTRACTOR_SYS
 from .manifest import BankManifest, SkillSlotSpec, load_config_file
 from .probe_bus import ProbeBusRegistry, SessionCapabilityManager, parse_layered_skill_header
+from .sensory import decode_input_audio_part, has_input_audio, pack_l5_patch
 from .sqlite_store import SQLiteMemoryStore
 from .store import CATEGORY_LIST, GeneralMemoryStore, MemoryItem, ScopePolicyFilter
 
@@ -191,6 +192,7 @@ def normalize_loom_payload(
         "chat_template_kwargs",
         "response_format",
         "seed",
+        "fok_l5_patch",
     ):
         if k in req_body and req_body[k] is not None:
             out[k] = req_body[k]
@@ -205,6 +207,129 @@ def normalize_loom_payload(
     max_tok = out.get("max_tokens")
     is_aux = bool(max_tok is not None and int(max_tok) <= 64 and any("title" in s for s in sys_texts))
     return out, is_aux
+
+
+SENSORY_DIRECT_PREFILL = "<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_text|>"
+
+
+def _prepare_sensory_audio_request(
+    state: "FOKProxyState",
+    req_body: dict[str, Any],
+    base_payload: dict[str, Any],
+    *,
+    head_preference: str | None = None,
+) -> dict[str, Any] | None:
+    """If the request contains OpenAI `input_audio` part(s), encode & pack an L5 Ridge patch.
+
+    Mutates `base_payload` in place (rewriting the `input_audio` parts into `K` neutral `" ."`
+    placeholder slots and attaching `"fok_l5_patch"`). Returns telemetry metadata, or `None`
+    immediately with zero overhead when no `input_audio` parts are present.
+    """
+    msgs = base_payload.get("messages") or []
+    if not has_input_audio(msgs):
+        return None
+
+    import numpy as np
+
+    t0 = time.perf_counter()
+    # Find the last message containing `input_audio` parts; flatten any older audio turns to text.
+    target_idx = -1
+    for i, m in enumerate(msgs):
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "input_audio" for p in c):
+            target_idx = i
+    if target_idx < 0:
+        return None
+
+    for i in range(target_idx):
+        c = msgs[i].get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") == "input_audio" for p in c):
+            txt = extract_user_text(msgs[i]).strip()
+            msgs[i] = dict(msgs[i], content=f"[audio clip]\n{txt}" if txt else "[audio clip]")
+
+    target_msg = msgs[target_idx]
+    audio_parts: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    for p in target_msg.get("content") or []:
+        if isinstance(p, dict) and p.get("type") == "input_audio":
+            audio_parts.append(p)
+        elif isinstance(p, dict) and p.get("type") == "text":
+            t = str(p.get("text") or "").strip()
+            if t:
+                text_parts.append(t)
+        elif isinstance(p, str) and p.strip():
+            text_parts.append(p.strip())
+
+    if not audio_parts:
+        return None
+    if len(audio_parts) > 2:
+        LOG.warning("Received %d input_audio clips; L5 patch supports up to 2 spans, using first 2.", len(audio_parts))
+        audio_parts = audio_parts[:2]
+
+    user_q = "\n".join(text_parts).strip()
+    encoded: list[tuple[Any, Any]] = []
+    for part in audio_parts:
+        wav_16k = decode_input_audio_part(part)
+        head, vecs = state.cartridges.sensory.encode_and_project(wav_16k, preference=head_preference)
+        encoded.append((head, vecs))
+
+    prior_msgs = msgs[:target_idx]
+    role = target_msg.get("role", "user")
+
+    if len(encoded) == 1:
+        head0, vecs0 = encoded[0]
+        k0 = int(vecs0.shape[0])
+        k1 = 0
+        pos1 = 0
+        prefix0 = "Sound: ["
+        placeholder0 = " ." * k0
+        suffix = f"]\n{user_q}" if user_q else "]\nDescribe what you hear."
+        rewritten = f"{prefix0}{placeholder0}{suffix}"
+        tok0 = state.backend.count_input_tokens(prior_msgs + [{"role": role, "content": prefix0}])
+        pos0 = max(0, tok0 - 1) if tok0 is not None else max(2, len(prefix0.split()))
+        patch_hex = pack_l5_patch(vecs0, pos0, layer_sel=head0.inject_layer)
+        layer_sel = head0.inject_layer
+        head_names = [head0.name]
+    else:
+        (head0, vecs0), (head1, vecs1) = encoded[0], encoded[1]
+        k0 = int(vecs0.shape[0])
+        k1 = int(vecs1.shape[0])
+        prefix0 = "Sound 1: ["
+        placeholder0 = " ." * k0
+        between = "]\nSound 2: ["
+        placeholder1 = " ." * k1
+        suffix = f"]\n{user_q}" if user_q else "]\nDescribe and compare the two sounds."
+        rewritten = f"{prefix0}{placeholder0}{between}{placeholder1}{suffix}"
+        tok0 = state.backend.count_input_tokens(prior_msgs + [{"role": role, "content": prefix0}])
+        pos0 = max(0, tok0 - 1) if tok0 is not None else max(2, len(prefix0.split()))
+        tok1 = state.backend.count_input_tokens(prior_msgs + [{"role": role, "content": f"{prefix0}{placeholder0}{between}"}])
+        pos1 = max(pos0 + k0, tok1 - 1) if tok1 is not None else (pos0 + k0 + 4)
+        all_vecs = np.concatenate([vecs0, vecs1], axis=0)
+        patch_hex = pack_l5_patch(all_vecs, pos0, layer_sel=head0.inject_layer, pos1=pos1, k1=k1)
+        layer_sel = head0.inject_layer
+        head_names = [head0.name, head1.name]
+
+    msgs[target_idx] = dict(target_msg, content=rewritten)
+    base_payload["messages"] = msgs
+    base_payload["fok_l5_patch"] = patch_hex
+
+    # Inkling 2 Mini's CoT quotes literal prompt tokens from blk_bank[0] (" . . . ."),
+    # overriding L5 unless direct-answer prefill is used when reasoning_effort is unset/"none".
+    req_re = str(req_body.get("reasoning_effort") or "").strip().lower()
+    if req_re in ("", "none"):
+        base_payload["reasoning_effort"] = "none"
+        base_payload["fok_prefill"] = SENSORY_DIRECT_PREFILL
+
+    return {
+        "clips": len(encoded),
+        "heads": head_names,
+        "layer": layer_sel,
+        "pos0": pos0,
+        "k0": k0,
+        "pos1": pos1,
+        "k1": k1,
+        "encode_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
 
 
 AUTO_LEARN_SYS = (
@@ -1743,6 +1868,66 @@ def make_handler(state: FOKProxyState):
                 default_temperature=state.default_temperature,
                 default_top_p=state.default_top_p,
             )
+
+            # Phase 3: Zero-training L5 Sensory Audio Input Bus (`input_audio` content parts)
+            if has_input_audio(base_payload.get("messages") or []):
+                audio_head_hdr = (self.headers.get("X-FOK-Audio-Head") or "").strip() or None
+                try:
+                    sensory_meta = _prepare_sensory_audio_request(
+                        state,
+                        req_body,
+                        base_payload,
+                        head_preference=audio_head_hdr,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": f"Sensory audio input failed: {exc}"})
+                    return
+                if sensory_meta is not None:
+                    scope_audio = str(write_meta.get("scope", "default"))
+                    LOG.info(
+                        "Sensory L5 audio turn: clips=%d heads=%s L%d pos0=%d(k=%d) pos1=%d(k=%d) encode=%.1fms",
+                        sensory_meta["clips"],
+                        sensory_meta["heads"],
+                        sensory_meta["layer"],
+                        sensory_meta["pos0"],
+                        sensory_meta["k0"],
+                        sensory_meta["pos1"],
+                        sensory_meta["k1"],
+                        sensory_meta["encode_ms"],
+                    )
+                    state.telemetry.record_passthrough(
+                        reason="sensory_audio",
+                        scope=scope_audio,
+                        skill=sensory_meta["heads"][0] if sensory_meta["heads"] else None,
+                        skill_slot=None,
+                        skill_source="l5_sensory",
+                        query_preview=f"[audio x{sensory_meta['clips']}]",
+                    )
+                    try:
+                        with state.backend.open_passthrough(base_payload, ephemeral=True) as resp:
+                            if want_stream:
+                                self._stream_passthrough(resp)
+                            else:
+                                collected = self._collect_non_stream(resp)
+                                # If Loom's direct fok_prefill routed text into reasoning_content while content is empty,
+                                # promote it cleanly into message.content for standard OpenAI clients.
+                                ch0 = (collected.get("choices") or [None])[0]
+                                if isinstance(ch0, dict):
+                                    m0 = ch0.get("message")
+                                    if isinstance(m0, dict) and not (m0.get("content") or "").strip() and (m0.get("reasoning_content") or "").strip():
+                                        m0["content"] = m0.pop("reasoning_content")
+                                collected["fok_sensory"] = sensory_meta
+                                self._send_json(200, collected)
+                    except UpstreamHTTPError as e:
+                        state.telemetry.record_error("upstream")
+                        LOG.error("Upstream sensory audio %d: %s", e.status_code, e.body[:400])
+                        self._send_json(e.status_code, {"error": e.body})
+                    except Exception as e:
+                        state.telemetry.record_error("upstream")
+                        LOG.error("Upstream sensory audio error: %s", e)
+                        self._send_json(502, {"error": str(e)})
+                    return
+
             norm_msgs = base_payload["messages"]
             if write_meta.get("scope") in ("auto", "default") and (
                 (self.headers.get("X-FOK-Scope") or "").strip().lower() in ("", "auto")

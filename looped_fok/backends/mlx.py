@@ -577,6 +577,7 @@ class MLXBackend(FOKBackend):
                 "num_probe_channels": int(self.sidecars.skill_probe_w.shape[0]) if (self.sidecars and self.sidecars.skill_probe_w is not None) else 0,
                 "supports_layering": True,
                 "supports_probe_bus": True,
+                "supports_l5_patch": True,
                 "skill_probes": bool(self.sidecars and self.sidecars.skill_probe_w is not None),
             },
         )
@@ -773,6 +774,14 @@ class MLXBackend(FOKBackend):
             "slots": self.sidecars.num_slots if self.sidecars else 0,
             "active_memory_gb": round(mx.get_active_memory() / 1e9, 2),
         }
+
+    def count_input_tokens(self, messages: list[dict[str, Any]]) -> int | None:
+        """Return exact prompt token count (matching Loom's `/input_tokens` inclusive of `<|end_message|>`)."""
+        try:
+            return len(self._render_prompt_ids({"messages": messages}))
+        except Exception as exc:
+            LOG.debug("MLX count_input_tokens failed: %s", exc)
+            return None
 
     def _apply_swiglu_layers(self, hidden_last: Any, layers: list[tuple[int, float]], *, norm_cap_ratio: float = 0.50) -> Any:
         """Apply 1..N parallel additive Post-Coda SwiGLU adapters with `norm_cap_ratio * ||h||` safety L2 guard."""
@@ -1060,8 +1069,59 @@ class MLXBackend(FOKBackend):
         }
         return logits, sig, diag
 
-    def _prefill_with_snapshot(self, prefix_ids: list[int]) -> list[Any]:
+    def _prefill_l5_patched(self, token_ids: list[int], cache: list[Any], fok_l5_patch: str) -> Any:
+        """Prefill `token_ids` while injecting continuous `fok_l5_patch` vectors right after Prelude (Layer 5)."""
+        from ..sensory import unpack_l5_patch
+
+        mx, _, _, _, _, _, _, unweighted_rms_norm, _ = _require_mlx()
+        layer_sel, pos0, k0, pos1, k1, vecs = unpack_l5_patch(fok_l5_patch)
+        lm = self.model.model.language_model
+        inputs = mx.array([token_ids], dtype=mx.int32)
+        hidden_states = lm.embed(inputs)
+        dtype = hidden_states.dtype
+        t_len = int(hidden_states.shape[1])
+        conv_mask = cache[0][1].make_mask(t_len) if cache[0] is not None else None
+        core = lm.args.loop_core
+        caches = iter(cache)
+
+        def _run_seg(layers, hs, bs, bank=None):
+            for i, layer in enumerate(layers):
+                messages = None if bank is None else lm.message_input(bank, i)
+                hs, bs = layer(hs, bs, cache=next(caches), conv_mask=conv_mask, messages=messages)
+            return hs, bs
+
+        # 1. Prelude (layers 0..5)
+        prelude_h, prelude_bs = _run_seg(lm.layers[: core.start], hidden_states, None)
+        if layer_sel == 5 and t_len > 1:
+            ph_np = np.array(prelude_h.astype(mx.float32), copy=True)  # [1, T, 2304]
+            if k0 > 0 and 0 <= pos0 and pos0 + k0 <= t_len:
+                ph_np[0, pos0 : pos0 + k0, :] = vecs[:k0]
+            if k1 > 0 and 0 <= pos1 and pos1 + k1 <= t_len:
+                ph_np[0, pos1 : pos1 + k1, :] = vecs[k0 : k0 + k1]
+            prelude_h = mx.array(ph_np, dtype=dtype)
+        prelude = (prelude_h, prelude_bs)
+        hs, bs = prelude
+
+        # 2. Three recurrent Core passes
+        for lp in range(lm.args.loop_config["num_passes"]):
+            bank = None
+            if lp > 0:
+                bank = (bs[prelude[1].shape[0] + 1 :], unweighted_rms_norm(hs.astype(mx.float32)))
+                hs, bs = prelude
+            hs, bs = _run_seg(lm.layers[core.start : core.stop], hs, bs, bank=bank)
+
+        # 3. Coda (layers 18..23) + final norm
+        hs, _ = _run_seg(lm.layers[core.stop :], hs, bs)
+        hs = lm.norm(hs)
+        mx.eval([c.state for c in cache])
+        return self._project_logits(hs[:, -1:, :])
+
+    def _prefill_with_snapshot(self, prefix_ids: list[int], fok_l5_patch: str | None = None) -> list[Any]:
         """Prefill `prefix_ids` (or reuse identical snapshotted prefix cache) and return a fresh mutable cache."""
+        if fok_l5_patch:
+            cache = self.model.make_cache()
+            self._prefill_l5_patched(prefix_ids, cache, fok_l5_patch)
+            return cache
         prefix_key = tuple(prefix_ids)
         if self._cached_prefix_ids == prefix_key and self._cached_prefix_state is not None:
             return _clone_cache_list(self._cached_prefix_state)
@@ -1072,14 +1132,18 @@ class MLXBackend(FOKBackend):
         return cache
 
     def open_passthrough(self, payload: dict[str, Any], *, ephemeral: bool = False) -> ByteLineStream:
+        l5_patch = payload.get("fok_l5_patch")
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(payload)
             if ephemeral:
                 full_ids = prefix_ids + self._pf_mm_ids
                 cache = self.model.make_cache()
-                logits = self._prefill_chunks(full_ids, cache)
+                if l5_patch:
+                    logits = self._prefill_l5_patched(full_ids, cache, str(l5_patch))
+                else:
+                    logits = self._prefill_chunks(full_ids, cache)
             else:
-                cache = self._prefill_with_snapshot(prefix_ids)
+                cache = self._prefill_with_snapshot(prefix_ids, fok_l5_patch=str(l5_patch) if l5_patch else None)
                 logits = self._prefill_chunks(self._pf_mm_ids, cache)
             prompt_tokens_count = len(prefix_ids) + len(self._pf_mm_ids)
         return _MLXGenerationStream(
@@ -1108,8 +1172,9 @@ class MLXBackend(FOKBackend):
         with self._gpu_lock:
             t_total = time.perf_counter()
             prefix_ids = self._render_prompt_ids(base_payload)
+            l5_patch = base_payload.get("fok_l5_patch")
             # 1. Prefill unsteered prompt up to `<|end_message|>` and snapshot cache!
-            cache = self._prefill_with_snapshot(prefix_ids)
+            cache = self._prefill_with_snapshot(prefix_ids, fok_l5_patch=str(l5_patch) if l5_patch else None)
             # 2. Run 1-token `<|message_model|>` FOK Pass-0 + Coda + native Skill probe!
             logits, sig, diag = self._forward_fok_probe_step(
                 self._pf_mm_ids,
@@ -1168,7 +1233,8 @@ class MLXBackend(FOKBackend):
             layers.append((0, float(mem_scale)))
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(base_payload)
-            cache = self._prefill_with_snapshot(prefix_ids)
+            l5_patch = base_payload.get("fok_l5_patch")
+            cache = self._prefill_with_snapshot(prefix_ids, fok_l5_patch=str(l5_patch) if l5_patch else None)
             suffix_text = fok_prefill if fok_prefill is not None else PF_MM
             suffix_ids = self._encode_raw(suffix_text)
             # Prefill suffix up to last-1 token cleanly, then last token with parallel Post-Coda SwiGLU layers!
@@ -1208,7 +1274,8 @@ class MLXBackend(FOKBackend):
             return {}
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(base_payload)
-            cache = self._prefill_with_snapshot(prefix_ids)
+            l5_patch = base_payload.get("fok_l5_patch")
+            cache = self._prefill_with_snapshot(prefix_ids, fok_l5_patch=str(l5_patch) if l5_patch else None)
             probe_ids = self._encode_raw(fok_prefill) if fok_prefill is not None else self._pf_mm_ids
             if len(probe_ids) > 1:
                 self._prefill_chunks(probe_ids[:-1], cache)

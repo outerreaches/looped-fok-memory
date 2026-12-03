@@ -389,6 +389,7 @@ class LoomBackend(FOKBackend):
                 "num_probe_channels": num_probes,
                 "supports_layering": max_slots >= 16,
                 "supports_probe_bus": num_probes >= 16,
+                "supports_l5_patch": True,
                 "deploy_json": str(self.deploy_json) if self.deploy_json else None,
             },
         )
@@ -839,6 +840,21 @@ class LoomBackend(FOKBackend):
         if status >= 400:
             raise UpstreamHTTPError(status, raw)
         return json.loads(raw)
+
+    def count_input_tokens(self, messages: list[dict[str, Any]]) -> int | None:
+        """Query Loom's exact `/v1/chat/completions/input_tokens` endpoint for bit-exact L5 span offsets."""
+        try:
+            code, parsed = self._loom_json_request(
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {"model": self.model, "messages": messages},
+                timeout=10.0,
+            )
+            if code == 200 and isinstance(parsed, dict) and parsed.get("input_tokens") is not None:
+                return int(parsed["input_tokens"])
+        except Exception as exc:
+            LOG.debug("Loom count_input_tokens failed: %s", exc)
+        return None
 
     def _loom_json_request(self, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
         conn = self._connect(timeout=timeout)

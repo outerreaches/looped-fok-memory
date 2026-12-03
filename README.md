@@ -193,6 +193,33 @@ looped-fok bank verify deploy/bank_4slot.example.json
 
 Use `X-Fok-Skill: rust|threejs-v2|z3|rust+humanwrite-v2|off` (up to 3 simultaneous layers) and `X-FOK-Session: <id>` on any request to override, layer, or pin cartridges per session. Toggle Probe Bus channels live via `POST /fok/bus` (e.g. `{"channel": 15, "enabled": true}`), manage session pins via `/fok/session/cartridges`, or expose optional explicit control to any MCP-compatible agent via `python3 -m looped_fok.mcp_cartridges`. Service templates for Linux (`systemd`), macOS (`launchd`), and Windows (`PowerShell`) live in [`deploy/`](deploy/). See [`examples/quickstart_coding_agent.py`](examples/quickstart_coding_agent.py), [`examples/custom_policy_filter.py`](examples/custom_policy_filter.py), [`docs/architecture.md`](docs/architecture.md), [`docs/capability_cartridges.md`](docs/capability_cartridges.md), and [`server/README.md`](server/README.md) for full details.
 
+### Zero-Training `L5` Sensory Audio Input Bus (`input_audio` & `.fokpkg` v2 `sensory_audio`)
+
+Drop a `sensory_audio` `.fokpkg` v2 cartridge (containing a closed-form FP16 Ridge projection matrix into Inkling 2 Mini's **Layer 5** Prelude→3×Core boundary) into `~/.local/share/looped-fok/cartridges/`. It auto-mounts on startup with zero LLM training and zero startup RAM cost (the frozen audio encoder loads lazily on CPU only when an audio turn arrives), and lets standard OpenAI `input_audio` requests work directly against `/v1/chat/completions` (supporting 1-clip identification, 2-clip dual-span temporal comparison, and optional `X-FOK-Audio-Head: ast|wavlm` selection):
+
+```python
+import base64, requests
+
+wav_b64 = base64.b64encode(open("clip.wav", "rb").read()).decode()
+resp = requests.post("http://127.0.0.1:8190/v1/chat/completions", json={
+    "model": "inkling-fok-memory",
+    "messages": [{
+        "role": "user",
+        "content": [
+            {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+            {"type": "text", "text": "What sound is this?"},
+        ],
+    }],
+})
+print(resp.json()["choices"][0]["message"]["content"])
+```
+
+---
+
+## Attributions
+
+See [`ATTRIBUTIONS.md`](ATTRIBUTIONS.md) for full research lineage and credits, including **Jackie (`@latakian_`)** (zero-training `L5` audio Ridge map on Inkling 2 Mini), **Hazy Research** (*Plato's Key*), and **Dimitris Papailiopoulos** (*Weight-Space Micromachines*).
+
 ---
 
 ## License
