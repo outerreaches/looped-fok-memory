@@ -1133,10 +1133,13 @@ class MLXBackend(FOKBackend):
 
     def open_passthrough(self, payload: dict[str, Any], *, ephemeral: bool = False) -> ByteLineStream:
         l5_patch = payload.get("fok_l5_patch")
+        pf_raw = payload.get("fok_prefill")
+        pf_ids = self._encode_raw(str(pf_raw)) if pf_raw else self._pf_mm_ids
+        init_mode = _infer_initial_parser_mode(str(pf_raw)) if pf_raw else "header"
         with self._gpu_lock:
             prefix_ids = self._render_prompt_ids(payload)
             if ephemeral:
-                full_ids = prefix_ids + self._pf_mm_ids
+                full_ids = prefix_ids + pf_ids
                 cache = self.model.make_cache()
                 if l5_patch:
                     logits = self._prefill_l5_patched(full_ids, cache, str(l5_patch))
@@ -1144,8 +1147,8 @@ class MLXBackend(FOKBackend):
                     logits = self._prefill_chunks(full_ids, cache)
             else:
                 cache = self._prefill_with_snapshot(prefix_ids, fok_l5_patch=str(l5_patch) if l5_patch else None)
-                logits = self._prefill_chunks(self._pf_mm_ids, cache)
-            prompt_tokens_count = len(prefix_ids) + len(self._pf_mm_ids)
+                logits = self._prefill_chunks(pf_ids, cache)
+            prompt_tokens_count = len(prefix_ids) + len(pf_ids)
         return _MLXGenerationStream(
             self,
             first_logits=logits,
@@ -1157,7 +1160,7 @@ class MLXBackend(FOKBackend):
             stop_strings=payload.get("stop") if isinstance(payload.get("stop"), list) else ([payload["stop"]] if isinstance(payload.get("stop"), str) else None),
             adapter_slot=None,
             adapter_scale=1.0,
-            initial_parser_mode="header",
+            initial_parser_mode=init_mode,
             prompt_tokens_count=prompt_tokens_count,
         )
 
